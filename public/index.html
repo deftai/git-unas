@@ -117,16 +117,16 @@ border-top:1px solid #2a3140}
     <div class="msg" id="setup-msg"></div>
   </div>
   <!-- Login form -->
-  <div id="auth-login-form" style="display:none;background:#1a1f2b;border:1px solid #2a3140;border-radius:8px;padding:32px;width:340px;max-width:90vw">
+  <form id="auth-login-form" method="post" action="#" onsubmit="event.preventDefault(); doLogin();" style="display:none;background:#1a1f2b;border:1px solid #2a3140;border-radius:8px;padding:32px;width:340px;max-width:90vw">
     <h2 style="color:#8be9fd;margin:0 0 16px 0;font-size:18px">git-unas</h2>
-    <div class="row"><label>Username</label><input type="text" id="login-username" placeholder="username" autocomplete="username"></div>
-    <div class="row"><label>Password</label><input type="password" id="login-password" placeholder="password" autocomplete="current-password"></div>
+    <div class="row"><label for="login-username">Username</label><input type="text" id="login-username" name="username" placeholder="username" autocomplete="username" autocapitalize="off" spellcheck="false"></div>
+    <div class="row"><label for="login-password">Password</label><input type="password" id="login-password" name="password" placeholder="password" autocomplete="current-password"></div>
     <div id="login-totp-row" style="display:none">
-      <div class="row"><label>2FA code</label><input type="text" id="login-totp" placeholder="6-digit code" maxlength="8" inputmode="numeric" autocomplete="one-time-code" style="width:120px;flex:none"></div>
+      <div class="row"><label for="login-totp">2FA code</label><input type="text" id="login-totp" name="totp" placeholder="6-digit code" maxlength="8" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" style="width:120px;flex:none"></div>
     </div>
-    <div class="row"><button onclick="doLogin()">Log in</button></div>
+    <div class="row"><button type="submit">Log in</button></div>
     <div class="msg" id="login-msg"></div>
-  </div>
+  </form>
 </div>
 <!-- Header with user info -->
 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
@@ -720,8 +720,9 @@ Post a Slack message whenever a scheduled job (backup, GitHub / Bitwarden / Fly 
     <p style="font-size:12px;color:#9aa0a6;margin:0 0 12px 0">Scan with your authenticator app</p>
     <img id="totp-qr" src="" alt="QR code" style="width:200px;height:200px;border-radius:4px;background:#fff;padding:4px;display:block;margin:0 auto 8px">
     <p style="font-size:11px;color:#7a8190;margin:0 0 2px 0">Or enter manually:</p>
-    <code id="totp-secret" style="font-size:11px;word-break:break-all;color:#c6c9cc;display:block;margin-bottom:12px"></code>
-    <div class="row"><label style="flex:none">Verify code</label><input type="text" id="totp-verify-code" placeholder="6-digit code" maxlength="8" inputmode="numeric" style="width:100px;flex:none"></div>
+    <code id="totp-secret" style="font-size:11px;word-break:break-all;color:#c6c9cc;display:block;margin-bottom:8px"></code>
+    <p style="font-size:11px;margin:0 0 12px 0"><a id="totp-otpauth" href="#" style="color:#8be9fd">Set up in Apple Passwords / authenticator app</a></p>
+    <div class="row"><label style="flex:none">Verify code</label><input type="text" id="totp-verify-code" placeholder="6-digit code" maxlength="8" inputmode="numeric" autocomplete="one-time-code" style="width:100px;flex:none"></div>
     <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
       <button onclick="confirmTotp()" style="font-size:12px">Enable 2FA</button>
       <button onclick="closeTotpModal()" style="background:#111621;border-color:#3a4255;color:#9aa0a6;font-size:12px">Cancel</button>
@@ -2059,8 +2060,6 @@ async function doLogout() {
 }
 
 // Enter key support on login / setup forms
-document.getElementById('login-password').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
-document.getElementById('login-totp').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 document.getElementById('setup-password').addEventListener('keydown', e => { if (e.key === 'Enter') doSetup(); });
 
 // ---- Admin user management ----
@@ -2114,6 +2113,7 @@ async function adminSetupTotp(userId) {
       _totpTargetUserId = userId;
       document.getElementById('totp-qr').src = r.data.qrDataUrl;
       document.getElementById('totp-secret').textContent = r.data.secret;
+      document.getElementById('totp-otpauth').href = r.data.otpauthUri || '#';
       document.getElementById('totp-verify-code').value = '';
       const m = document.getElementById('totp-msg'); m.textContent = ''; m.className = 'msg';
       document.getElementById('totp-modal').style.display = 'flex';

@@ -203,7 +203,7 @@ authRouter.post('/users/:id/totp/setup', async (req: Request, res: Response) => 
   }
   try {
     const result = await beginTotpSetup(id);
-    res.json({ success: true, secret: result.secret, qrDataUrl: result.qrDataUrl });
+    res.json({ success: true, secret: result.secret, qrDataUrl: result.qrDataUrl, otpauthUri: result.otpauthUri });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
   }

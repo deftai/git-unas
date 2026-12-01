@@ -177,11 +177,14 @@ export function verifyTotp(secret: string, code: string): boolean {
   return false;
 }
 
-export async function totpQrDataUrl(username: string, secret: string): Promise<string> {
+export function totpUri(username: string, secret: string): string {
   const label = encodeURIComponent(`git-unas:${username}`);
   const issuer = encodeURIComponent('git-unas');
-  const uri = `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
-  return QRCode.toDataURL(uri);
+  return `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+}
+
+export async function totpQrDataUrl(username: string, secret: string): Promise<string> {
+  return QRCode.toDataURL(totpUri(username, secret));
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +249,7 @@ export function deleteUser(id: string): boolean {
 /** Begin TOTP setup for a user. Returns QR code data URL + secret. */
 export async function beginTotpSetup(
   userId: string,
-): Promise<{ secret: string; qrDataUrl: string }> {
+): Promise<{ secret: string; qrDataUrl: string; otpauthUri: string }> {
   const users = loadUsers();
   const user = users.find((u) => u.id === userId);
   if (!user) throw new Error('User not found');
@@ -254,7 +257,7 @@ export async function beginTotpSetup(
   user.totpPending = secret;
   saveUsers(users);
   const qrDataUrl = await totpQrDataUrl(user.username, secret);
-  return { secret, qrDataUrl };
+  return { secret, qrDataUrl, otpauthUri: totpUri(user.username, secret) };
 }
 
 /** Confirm TOTP setup with a valid code. Activates TOTP for the user. */
