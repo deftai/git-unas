@@ -39,7 +39,7 @@ The admin UI is then available at `https://<device-ip>/git-unas/`.
 ### Manual `.deb`
 
 ```sh
-VER=1.3.17
+VER=1.3.18
 curl -fsSL -O https://github.com/demiurge28/git-unas/releases/download/v${VER}/git-unas_${VER}_arm64.deb
 dpkg -i git-unas_${VER}_arm64.deb
 ```

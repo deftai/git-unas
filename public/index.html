@@ -121,8 +121,8 @@ border-top:1px solid #2a3140}
     <h2 style="color:#8be9fd;margin:0 0 16px 0;font-size:18px">git-unas</h2>
     <div class="row"><label for="login-username">Username</label><input type="text" id="login-username" name="username" placeholder="username" autocomplete="username" autocapitalize="off" spellcheck="false"></div>
     <div class="row"><label for="login-password">Password</label><input type="password" id="login-password" name="password" placeholder="password" autocomplete="current-password"></div>
-    <div id="login-totp-row" style="display:none">
-      <div class="row"><label for="login-totp">2FA code</label><input type="text" id="login-totp" name="totp" placeholder="6-digit code" maxlength="8" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" style="width:120px;flex:none"></div>
+    <div id="login-totp-row">
+      <div class="row"><label for="login-totp">2FA code</label><input type="text" id="login-totp" name="totp" placeholder="if enabled" maxlength="8" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" style="width:120px;flex:none"></div>
     </div>
     <div class="row"><button type="submit">Log in</button></div>
     <div class="msg" id="login-msg"></div>
@@ -2027,14 +2027,13 @@ async function doSetup() {
 async function doLogin() {
   const username = document.getElementById('login-username').value.trim();
   const password = document.getElementById('login-password').value;
-  const totpCode = document.getElementById('login-totp').value.trim() || undefined;
+  const totpCode = document.getElementById('login-totp').value.replace(/\D/g, '') || undefined;
   if (!username || !password) { msg('login-msg', 'Username and password required', false); return; }
   spin(true, 'Logging in…');
   try {
     const r = await post('api/auth/login', { username, password, totpCode });
     if (r.ok) {
       if (r.data.requires_totp) {
-        document.getElementById('login-totp-row').style.display = 'block';
         document.getElementById('login-totp').focus();
         msg('login-msg', 'Enter your 2FA code', true);
         spin(false); return;
@@ -2054,7 +2053,6 @@ async function doLogout() {
   document.getElementById('login-username').value = '';
   document.getElementById('login-password').value = '';
   document.getElementById('login-totp').value = '';
-  document.getElementById('login-totp-row').style.display = 'none';
   document.getElementById('auth-login-form').style.display = 'none';
   showLoginForm();
 }
