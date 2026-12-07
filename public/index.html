@@ -405,13 +405,13 @@ Restore copies commits, branches, and tags only. Issues, pull requests, releases
   <div class="tab-pane" id="add-tab-org">
     <div class="row">
       <label>Org / User</label>
-      <select id="add-org-select" style="flex:2">
+      <select id="add-org-select" style="flex:2" onchange="clearOrgChecklist()">
         <option value="">— select —</option>
       </select>
       <button onclick="archLoadOrgRepos()" style="flex:none">Load repos</button>
     </div>
     <div class="row"><label>Or type login</label>
-    <input type="text" id="add-org-manual" placeholder="org not in the list" autocomplete="off"></div>
+    <input type="text" id="add-org-manual" placeholder="org not in the list" autocomplete="off" oninput="clearOrgChecklist()"></div>
     <div class="row"><label>Enterprise label</label>
     <input type="text" id="add-org-enterprise" placeholder="optional display group, e.g. deftai" autocomplete="off"></div>
     <div class="row"><label>Org token</label>
@@ -1273,40 +1273,47 @@ async function archLoadOrgs() {
   } catch {}
 }
 
+let _orgReposLoaded = false;
+let _orgReposFor = '';
+
+function clearOrgChecklist() {
+  _orgReposLoaded = false;
+  _orgReposFor = '';
+  const listEl = document.getElementById('org-repo-list');
+  if (listEl) listEl.innerHTML = '<span style="color:#5a6172">Load repos to see this org.</span>';
+}
+
 async function archLoadOrgRepos() {
   const typed = document.getElementById('add-org-manual').value.trim();
   const org = typed || document.getElementById('add-org-select').value;
   if (!org) return;
   const listEl = document.getElementById('org-repo-list');
   listEl.innerHTML = '<span style="color:#9aa0a6">Loading…</span>';
+  _orgReposLoaded = false;
+  _orgReposFor = '';
   try {
     const token = document.getElementById('add-org-token').value;
     const r = await post('api/archive/repos/query', { org, token: token || undefined });
     if (!r.ok) {
-      _orgReposLoaded = true;
       listEl.innerHTML = '<span style="color:#e0a0a0">' + escHtml(r.data.error || 'Failed to load repos') + '</span>';
       return;
     }
-    const j = r.data;
-    if (!j.repos.length) {
-      _orgReposLoaded = true;
-      listEl.innerHTML = '<span style="color:#5a6172">No repos found.</span>';
+    const visible = (r.data.repos || []).filter(repo => !repo.archived);
+    _orgReposLoaded = true;
+    _orgReposFor = org;
+    if (!visible.length) {
+      listEl.innerHTML = '<span style="color:#5a6172">No unarchived repos. Adding this org watches all current and future repos.</span>';
       return;
     }
-    _orgReposLoaded = true;
-    listEl.innerHTML = j.repos
-      .filter(r => !r.archived)
-      .map(r => `<div class="repo-check-row">
-        <input type="checkbox" id="orc-${r.name}" value="${r.name}" checked>
-        <label for="orc-${r.name}">${r.name}${r.private ? ' 🔒' : ''}</label>
+    listEl.innerHTML = visible
+      .map(repo => `<div class="repo-check-row">
+        <input type="checkbox" id="orc-${escHtml(repo.name)}" value="${escHtml(repo.name)}" checked>
+        <label for="orc-${escHtml(repo.name)}">${escHtml(repo.name)}${repo.private ? ' 🔒' : ''}</label>
       </div>`).join('');
   } catch {
-    _orgReposLoaded = true;
     listEl.innerHTML = '<span style="color:#e0a0a0">Failed to load repos.</span>';
   }
 }
-
-let _orgReposLoaded = false;
 
 function orgCheckAll(v) {
   document.querySelectorAll('#org-repo-list input[type=checkbox]').forEach(c => c.checked = v);
@@ -1321,16 +1328,20 @@ async function archAddOrg() {
   const retentionDays = retVal ? parseInt(retVal, 10) : null;
   const enterprise = document.getElementById('add-org-enterprise').value.trim() || null;
   const token = document.getElementById('add-org-token').value;
-  const checked = Array.from(document.querySelectorAll('#org-repo-list input[type=checkbox]:checked'))
-    .map(c => c.value);
-  const all = document.querySelectorAll('#org-repo-list input[type=checkbox]').length;
+  const checklistForThisOrg = _orgReposLoaded && _orgReposFor === owner;
+  const checked = checklistForThisOrg
+    ? Array.from(document.querySelectorAll('#org-repo-list input[type=checkbox]:checked')).map(c => c.value)
+    : [];
+  const all = checklistForThisOrg
+    ? document.querySelectorAll('#org-repo-list input[type=checkbox]').length
+    : 0;
   let includeRepos;
-  if (!_orgReposLoaded) {
+  if (!checklistForThisOrg || all === 0) {
     includeRepos = ['*'];
-  } else if (all > 0 && checked.length === all) {
+  } else if (checked.length === all) {
     includeRepos = ['*'];
   } else if (checked.length === 0) {
-    msg('add-org-msg', 'Select at least one repo. An empty checklist does not archive every repo.', false);
+    msg('add-org-msg', 'Select at least one repo, or choose All. An empty checklist does not archive every repo.', false);
     return;
   } else {
     includeRepos = checked;
