@@ -41,6 +41,7 @@ beforeEach(() => {
   process.env.ARCHIVE_CONFIG_PATH = path.join(tmpDir, 'archive-config.json');
   process.env.ARCHIVE_CACHE_PATH = path.join(tmpDir, 'archive-cache.json');
   process.env.ARCHIVE_RUNS_PATH = path.join(tmpDir, 'archive-runs.json');
+  process.env.GIT_UNAS_SKIP_METADATA = '1';
   mockSpawn.mockReset();
   jest.resetModules();
 });
@@ -50,6 +51,7 @@ afterEach(() => {
   delete process.env.ARCHIVE_CONFIG_PATH;
   delete process.env.ARCHIVE_CACHE_PATH;
   delete process.env.ARCHIVE_RUNS_PATH;
+  delete process.env.GIT_UNAS_SKIP_METADATA;
 });
 
 async function imp() {

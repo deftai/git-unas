@@ -1,3 +1,6 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { Router, Request, Response } from 'express';
 import {
   loadArchiveConfig,
@@ -11,6 +14,7 @@ import {
   getArchiveProgress,
   loadRunHistory,
   listSnapshots,
+  resolveSnapshot,
   listRestoreTargetOptions,
   addRestoreTarget,
   updateRestoreTarget,
@@ -32,6 +36,8 @@ import {
   type RestoreInput,
 } from '../services/restoreService';
 import { redactSecrets } from '../services/redact';
+import { METADATA_CATEGORIES } from '../services/metadata/types';
+import { extractMetadataArchive, metadataSibling, readManifest } from '../services/metadata/files';
 
 export const archiveRouter = Router();
 
@@ -275,6 +281,8 @@ archiveRouter.post('/entries', (req: Request, res: Response) => {
     token: entryToken,
     enterprise:
       typeof body.enterprise === 'string' && body.enterprise.trim() ? body.enterprise.trim() : null,
+    metadataBackup: body.metadataBackup === false ? false : true,
+    metadataCategories: sanitizeMetadataCategories(body.metadataCategories),
   };
 
   config.entries.push(entry);
@@ -300,6 +308,11 @@ archiveRouter.patch('/entries/:id', (req: Request, res: Response) => {
   if (patch.token === '***' || patch.token === undefined) delete patch.token;
   if (patch.token === '') patch.token = null;
   if (patch.enterprise === '') patch.enterprise = null;
+  if ('metadataBackup' in patch)
+    patch.metadataBackup = patch.metadataBackup === false ? false : true;
+  if ('metadataCategories' in patch) {
+    patch.metadataCategories = sanitizeMetadataCategories(patch.metadataCategories);
+  }
   config.entries[idx] = { ...config.entries[idx], ...patch, id };
   saveArchiveConfig(config);
   startArchiveScheduler(config);
@@ -456,7 +469,23 @@ function restoreInput(body: Record<string, unknown>): RestoreInput {
     unarchive: body['unarchive'] === true,
     passphrase: typeof body['passphrase'] === 'string' ? body['passphrase'] : undefined,
     token: typeof body['token'] === 'string' ? body['token'] : undefined,
+    metadataCategories: Array.isArray(body['metadataCategories'])
+      ? body['metadataCategories'].filter((item): item is string => typeof item === 'string')
+      : undefined,
   };
+}
+
+function sanitizeMetadataCategories(
+  value: ArchiveEntry['metadataCategories'] | undefined,
+): Record<string, boolean> | null {
+  if (!value || typeof value !== 'object') return null;
+  const cleaned: Record<string, boolean> = {};
+  for (const category of METADATA_CATEGORIES) {
+    const flag = (value as Record<string, unknown>)[category];
+    if (flag === false) cleaned[category] = false;
+    else if (flag === true) cleaned[category] = true;
+  }
+  return cleaned;
 }
 
 function sendRestoreError(res: Response, err: unknown): void {
@@ -488,6 +517,39 @@ function sendRestoreError(res: Response, err: unknown): void {
 // ---------------------------------------------------------------------------
 // POST /api/archive/restore/preview — decrypt/list refs, do not push
 // ---------------------------------------------------------------------------
+archiveRouter.post('/restore/metadata', async (req: Request, res: Response) => {
+  const config = loadArchiveConfig();
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-meta-read-'));
+  try {
+    const runDir = typeof body['runDir'] === 'string' ? body['runDir'] : '';
+    const filename = typeof body['filename'] === 'string' ? body['filename'] : '';
+    const snapshot = resolveSnapshot(config.baseDir, runDir, filename);
+    const metaPath = metadataSibling(snapshot.resolvedPath);
+    if (!metaPath) {
+      res.json({ available: false, manifest: null });
+      return;
+    }
+    const typed = typeof body['passphrase'] === 'string' ? body['passphrase'] : '';
+    const passphrase = typed && typed !== '***' ? typed : config.passphrase;
+    await extractMetadataArchive(metaPath, work, passphrase, knownSecrets(config, passphrase));
+    const manifest = readManifest(work);
+    res.json({ available: !!manifest, manifest });
+  } catch (err) {
+    res
+      .status(400)
+      .json({
+        error: publicError(
+          err,
+          config,
+          typeof body['passphrase'] === 'string' ? body['passphrase'] : undefined,
+        ),
+      });
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
 archiveRouter.post('/restore/preview', async (req: Request, res: Response) => {
   try {
     const result = await previewRestore(restoreInput((req.body ?? {}) as Record<string, unknown>));

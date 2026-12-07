@@ -3,6 +3,9 @@ import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { decryptFile } from './encryptService';
+import { metadataSibling, extractMetadataArchive } from './metadata/files';
+import { restoreMetadata, MetadataRestoreReport } from './metadata/restore';
+import { checkWorkflowPermission, workflowPushError } from './metadata/workflows';
 import {
   createRepo,
   inspectRestoreTarget,
@@ -74,6 +77,11 @@ export interface RestoreInput {
   passphrase?: string;
   /** Optional one-off restore token. `***` keeps the configured token. */
   token?: string;
+  /**
+   * Metadata categories to restore after the git push. Absent means git data
+   * only, which is what clients written before metadata existed send.
+   */
+  metadataCategories?: string[];
 }
 
 export interface RestoreInspectionView {
@@ -107,8 +115,10 @@ export interface RestoreResult {
   force: boolean;
   /** Always false. Restore never prunes target refs. */
   wouldDeleteRefs: false;
-  /** Restore copies git objects only. */
-  gitDataOnly: true;
+  /** True when this run did not restore a metadata archive. */
+  gitDataOnly: boolean;
+  /** Per-category created, skipped, and failed counts. Null when metadata was not requested. */
+  metadataReport: MetadataRestoreReport | null;
   blocked: boolean;
   blockCode: RestoreBlockCode | null;
   blockReason: string | null;
@@ -355,7 +365,10 @@ async function readRefs(
 }
 
 function emptyResult(
-  partial: Omit<RestoreResult, 'wouldDeleteRefs' | 'gitDataOnly' | 'warnings'> & {
+  partial: Omit<
+    RestoreResult,
+    'wouldDeleteRefs' | 'gitDataOnly' | 'metadataReport' | 'warnings'
+  > & {
     warnings?: string[];
   },
 ): RestoreResult {
@@ -364,6 +377,7 @@ function emptyResult(
     warnings: partial.warnings ?? [],
     wouldDeleteRefs: false,
     gitDataOnly: true,
+    metadataReport: null,
   };
 }
 
@@ -481,6 +495,11 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     note({ phase: 'refs' });
     const { refs, head, headNote } = await readRefs(gitDir, secrets);
     const warnings: string[] = headNote ? [headNote] : [];
+    const workflow = await checkWorkflowPermission(gitDir, inspection.oauthScopes, (cmd, args) =>
+      runCommand(cmd, args, secrets),
+    );
+    if (workflow.block) throw new RestoreBlockedError('NO_PUSH', workflow.block);
+    if (workflow.warning) warnings.push(workflow.warning);
 
     const base: RestoreResult = emptyResult({
       dryRun,
@@ -558,7 +577,14 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       remoteUrl(resolvedToken.token, targetOwner, targetRepo),
       ...RESTORE_REFSPECS,
     );
-    await runCommand('git', pushArgs, secrets);
+    try {
+      await runCommand('git', pushArgs, secrets);
+    } catch (err) {
+      const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+      const explained = workflowPushError(message);
+      if (explained) throw new RestoreBlockedError('NO_PUSH', explained);
+      throw err;
+    }
 
     if (head) {
       note({ phase: 'default-branch', currentRepo: head });
@@ -574,6 +600,46 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       warnings.push(
         'Pushed refs, but the snapshot HEAD is detached so the default branch was left unchanged.',
       );
+    }
+
+    let metadataReport: MetadataRestoreReport | null = null;
+    const selectedMeta = Array.isArray(input.metadataCategories) ? input.metadataCategories : [];
+    if (selectedMeta.length > 0) {
+      note({ phase: 'metadata' });
+      const metaPath = metadataSibling(snapshot.resolvedPath);
+      if (!metaPath) {
+        warnings.push(
+          'No metadata archive was stored with this snapshot, so only git data was restored.',
+        );
+      } else {
+        try {
+          const metaDir = path.join(workDir, 'meta');
+          await extractMetadataArchive(metaPath, metaDir, passphrase, secrets);
+          const branches = new Set(
+            refs
+              .filter((ref) => ref.startsWith('refs/heads/'))
+              .map((ref) => ref.slice('refs/heads/'.length)),
+          );
+          metadataReport = await restoreMetadata({
+            token: resolvedToken.token,
+            owner: targetOwner,
+            repo: targetRepo,
+            metaDir: path.join(metaDir, 'tree'),
+            categories: selectedMeta,
+            branches,
+          });
+          for (const [name, row] of Object.entries(metadataReport.categories)) {
+            if (row.failed > 0) {
+              warnings.push(
+                `${name}: ${row.failed} failed, ${row.created} created, ${row.skipped} skipped`,
+              );
+            }
+          }
+        } catch (err) {
+          const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+          warnings.push(`Git refs were pushed, but metadata restore failed: ${message}`);
+        }
+      }
     }
 
     let historyWarning: string | null = null;
@@ -599,7 +665,14 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     }
     const reported = historyWarning ? [...warnings, historyWarning] : warnings;
     note({ phase: 'done', current: 1 });
-    return { ...base, warnings: reported, created, unarchived };
+    return {
+      ...base,
+      warnings: reported,
+      created,
+      unarchived,
+      metadataReport,
+      gitDataOnly: metadataReport === null,
+    };
   } catch (err) {
     const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
     console.error(`[git-unas] restore ${label} failed: ${message}`);

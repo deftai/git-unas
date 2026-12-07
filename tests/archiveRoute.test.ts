@@ -586,6 +586,7 @@ describe('restore routes', () => {
       blockReason: null,
       wouldDeleteRefs: false,
       gitDataOnly: true,
+      metadataReport: null,
       warnings: [],
       created: false,
       unarchived: false,
