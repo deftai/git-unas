@@ -7,6 +7,7 @@ import { spawn } from 'child_process';
 import { listOrgRepos } from './githubService';
 import { encryptFile } from './encryptService';
 import { notifyRun } from './notifyService';
+import { redactSecrets } from './redact';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -33,10 +34,36 @@ export interface ArchiveEntry {
   lastRun: string | null;
   lastStatus: 'ok' | 'error' | null;
   lastMessage: string | null;
+  /**
+   * Optional token used only for this entry. Fine-grained PATs cover one
+   * resource owner, so each org may need its own. Never returned unmasked.
+   */
+  token?: string | null;
+  /** Display-only grouping. Not used in paths, cache keys, or GitHub calls. */
+  enterprise?: string | null;
+}
+
+/** A pre-configured GitHub owner that restore is allowed to push into. */
+export interface RestoreTarget {
+  id: string;
+  owner: string;
+  ownerType: 'user' | 'org';
+  /** Empty when this target uses the global restore token. Never returned unmasked. */
+  token: string;
+  /** Display-only grouping. */
+  enterprise: string | null;
 }
 
 export interface ArchiveConfig {
   githubToken: string;
+  /**
+   * Optional token used for restore when a target has no token of its own.
+   * Fine-grained: Contents write + Administration write on the target.
+   * Absent on configs written before restore existed.
+   */
+  restoreToken?: string;
+  /** Owners restore may push into, besides the snapshot's original owner. */
+  restoreTargets?: RestoreTarget[];
   baseDir: string;
   defaultFrequency: Frequency;
   /** How many days to retain archive files. 1–180. */
@@ -51,11 +78,12 @@ export interface ArchiveConfig {
 // ---------------------------------------------------------------------------
 
 const CONFIG_PATH =
-  process.env.ARCHIVE_CONFIG_PATH ??
-  path.join(process.cwd(), 'config', 'archive-config.json');
+  process.env.ARCHIVE_CONFIG_PATH ?? path.join(process.cwd(), 'config', 'archive-config.json');
 
 const DEFAULT_CONFIG: ArchiveConfig = {
   githubToken: '',
+  restoreToken: '',
+  restoreTargets: [],
   baseDir: '',
   defaultFrequency: 'daily',
   retentionDays: 30,
@@ -82,13 +110,41 @@ export function saveArchiveConfig(config: ArchiveConfig): void {
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
 }
 
-/** Return config with token masked for API responses. */
+function maskSecret(value: string | null | undefined): string {
+  return value ? '***' : '';
+}
+
+/** Return config with every token and the passphrase masked for API responses. */
 export function maskedConfig(config: ArchiveConfig): ArchiveConfig {
   return {
     ...config,
-    githubToken: config.githubToken ? '***' : '',
-    passphrase: config.passphrase ? '***' : '',
+    githubToken: maskSecret(config.githubToken),
+    restoreToken: maskSecret(config.restoreToken),
+    passphrase: maskSecret(config.passphrase),
+    restoreTargets: (config.restoreTargets ?? []).map((t) => ({
+      ...t,
+      token: maskSecret(t.token),
+    })),
+    entries: (config.entries ?? []).map((e) => ({
+      ...e,
+      token: e.token ? '***' : '',
+    })),
   };
+}
+
+/** Cache key. Owner is part of the key so two orgs can archive a repo with the same name. */
+export function archiveCacheKey(owner: string, repo: string): string {
+  return `${owner}/${repo}`;
+}
+
+/**
+ * Run-folder prefix. Org runs are `<owner>_<timestamp>`.
+ * Single-repo runs are `<owner>__<repo>_<timestamp>` so they cannot collide
+ * with another owner's repo of the same name, or with an org folder.
+ * GitHub logins cannot contain `__`.
+ */
+export function runDirPrefix(owner: string, repo?: string): string {
+  return repo ? `${owner}__${repo}` : owner;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,10 +153,14 @@ export function maskedConfig(config: ArchiveConfig): ArchiveConfig {
 
 export function frequencyToCron(freq: Frequency): string {
   switch (freq) {
-    case 'hourly':  return '0 * * * *';
-    case 'daily':   return '0 2 * * *';
-    case 'weekly':  return '0 2 * * 0';
-    case 'monthly': return '0 2 1 * *';
+    case 'hourly':
+      return '0 * * * *';
+    case 'daily':
+      return '0 2 * * *';
+    case 'weekly':
+      return '0 2 * * 0';
+    case 'monthly':
+      return '0 2 1 * *';
   }
 }
 
@@ -152,15 +212,16 @@ interface CacheEntry {
 type ArchiveCache = Record<string, CacheEntry>; // key: "owner/repo"
 
 const CACHE_PATH =
-  process.env.ARCHIVE_CACHE_PATH ??
-  path.join(process.cwd(), 'config', 'archive-cache.json');
+  process.env.ARCHIVE_CACHE_PATH ?? path.join(process.cwd(), 'config', 'archive-cache.json');
 
 export function loadArchiveCache(): ArchiveCache {
   try {
     if (fs.existsSync(CACHE_PATH)) {
       return JSON.parse(fs.readFileSync(CACHE_PATH, 'utf8')) as ArchiveCache;
     }
-  } catch { /* fall through */ }
+  } catch {
+    /* fall through */
+  }
   return {};
 }
 
@@ -190,11 +251,7 @@ function invalidateCacheForDir(deletedDir: string, cache: ArchiveCache): boolean
  * Create a relative symlink in runDir pointing to prevArchivePath.
  * Returns the symlink path.
  */
-export function symlinkRepo(
-  prevArchivePath: string,
-  runDir: string,
-  filename: string,
-): string {
+export function symlinkRepo(prevArchivePath: string, runDir: string, filename: string): string {
   const linkPath = path.join(runDir, filename);
   const relTarget = path.relative(runDir, prevArchivePath);
   try {
@@ -210,9 +267,10 @@ export function symlinkRepo(
 // Retention / pruning
 // ---------------------------------------------------------------------------
 
-// Matches a run folder name: [prefix_]YYYY-MM-DD_HH-MM-SS
-// The date component always appears at the end.
-const RUN_DIR_RE = /(?:^|_)(\d{4}-\d{2}-\d{2})_\d{2}-\d{2}-\d{2}$/;
+// Matches a run folder name: [prefix_]YYYY-MM-DD_HH-MM-SS[-mmm][-n]
+// The date component is at the end. Milliseconds and a numeric suffix keep
+// two runs that start in the same second from sharing a directory.
+const RUN_DIR_RE = /(?:^|_)(\d{4}-\d{2}-\d{2})_\d{2}-\d{2}-\d{2}(?:-\d{3})?(?:-\d+)?$/;
 
 // Legacy: matches old flat archive filenames (owner__repo__YYYY-MM-DD_HH-MM-SS.tar.gz)
 const ARCHIVE_FILE_RE = /^(.+)__(.+)__(\d{4}-\d{2}-\d{2})_\d{2}-\d{2}-\d{2}\.tar\.gz(\.unas)?$/;
@@ -237,12 +295,36 @@ export function parseDateFromRunDir(name: string): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
+export interface PruneScope {
+  /** Org login or repo owner. */
+  owner: string;
+  /** Set for a single-repo entry. Omit for an org entry. */
+  repo?: string;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** True when a run folder belongs to this owner (and repo, for a single-repo entry). */
+export function runDirOwnedBy(name: string, scope: PruneScope): boolean {
+  const stamp = '\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}(?:-\\d{3})?(?:-\\d+)?$';
+  if (scope.repo) {
+    return new RegExp(`^${escapeRegExp(scope.owner)}__${escapeRegExp(scope.repo)}_${stamp}`).test(
+      name,
+    );
+  }
+  return new RegExp(`^${escapeRegExp(scope.owner)}_${stamp}`).test(name);
+}
+
 /**
  * Delete run folders inside baseDir that are older than retentionDays.
- * Also cleans up legacy flat archive files for the given owner/repo.
+ * When `scope` is set, only folders for that owner (and repo) are removed,
+ * so one org's retention cannot delete another org's archives — even when
+ * both orgs contain a repo of the same name.
  * Best-effort: failures are silently ignored.
  */
-export function pruneOldRunDirs(baseDir: string, retentionDays: number): void {
+export function pruneOldRunDirs(baseDir: string, retentionDays: number, scope?: PruneScope): void {
   if (!baseDir || !fs.existsSync(baseDir)) return;
 
   const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
@@ -251,14 +333,34 @@ export function pruneOldRunDirs(baseDir: string, retentionDays: number): void {
 
   const entries = fs.readdirSync(baseDir, { withFileTypes: true });
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory()) {
+      if (!scope) continue;
+      const legacy = ARCHIVE_FILE_RE.exec(entry.name);
+      if (!legacy) continue;
+      const [, fileOwner, fileRepo, dateStr] = legacy;
+      const fileDate = new Date(`${dateStr}T00:00:00Z`);
+      const ownerMatch = fileOwner === scope.owner;
+      const repoMatch = !scope.repo || fileRepo === scope.repo;
+      if (ownerMatch && repoMatch && !isNaN(fileDate.getTime()) && fileDate.getTime() < cutoff) {
+        try {
+          fs.unlinkSync(path.join(baseDir, entry.name));
+        } catch {
+          /* best-effort */
+        }
+      }
+      continue;
+    }
     const d = parseDateFromRunDir(entry.name);
-    if (d && d.getTime() < cutoff) {
-      const dirPath = path.join(baseDir, entry.name);
-      // Invalidate any cache entries pointing into this folder so the next
-      // run re-archives instead of symlinking to a deleted file.
-      if (invalidateCacheForDir(dirPath, cache)) cacheChanged = true;
-      try { fs.rmSync(dirPath, { recursive: true, force: true }); } catch { /* best-effort */ }
+    if (!d || d.getTime() >= cutoff) continue;
+    if (scope && !runDirOwnedBy(entry.name, scope)) continue;
+    const dirPath = path.join(baseDir, entry.name);
+    // Invalidate any cache entries pointing into this folder so the next
+    // run re-archives instead of symlinking to a deleted file.
+    if (invalidateCacheForDir(dirPath, cache)) cacheChanged = true;
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+    } catch {
+      /* best-effort */
     }
   }
 
@@ -279,11 +381,20 @@ export function pruneOldArchives(
  *  prefix: org name (for org runs) or repo name (for single-repo runs).
  */
 export function makeRunDir(baseDir: string, prefix?: string): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
+  const pad = (n: number, width = 2) => String(n).padStart(width, '0');
   const now = new Date();
-  const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
-  const name = prefix ? `${prefix}_${timestamp}` : timestamp;
-  const dir = path.join(baseDir, name);
+  const timestamp =
+    `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}` +
+    `_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}-${pad(now.getMilliseconds(), 3)}`;
+  const baseName = prefix ? `${prefix}_${timestamp}` : timestamp;
+  let name = baseName;
+  let dir = path.join(baseDir, name);
+  let n = 2;
+  while (fs.existsSync(dir)) {
+    name = `${baseName}-${n}`;
+    dir = path.join(baseDir, name);
+    n += 1;
+  }
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -324,8 +435,8 @@ export async function archiveRepo(
 ): Promise<string> {
   if (!config.baseDir) throw new Error('baseDir is not configured');
 
-  // When no shared runDir is given (standalone single-repo call), use the repo name as prefix.
-  const destDir = runDir ?? makeRunDir(config.baseDir, repo);
+  // Owner-qualified prefix so two orgs archiving the same repo name do not share a folder.
+  const destDir = runDir ?? makeRunDir(config.baseDir, runDirPrefix(owner, repo));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-archive-'));
   const cloneDir = path.join(tmpDir, `${repo}.git`);
 
@@ -346,9 +457,19 @@ export async function archiveRepo(
     }
 
     return tarPath;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      redactSecrets(message, [config.githubToken, config.restoreToken, config.passphrase]),
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+/** Token used to clone this entry. Per-entry token wins over the global archive token. */
+export function tokenForEntry(config: ArchiveConfig, entry: ArchiveEntry): string {
+  return entry.token?.trim() ? entry.token : config.githubToken;
 }
 
 /**
@@ -360,9 +481,10 @@ export async function archiveOrgEntry(
 ): Promise<{ repo: string; status: 'ok' | 'error' | 'skipped'; message: string }[]> {
   if (entry.type !== 'org') throw new Error('entry is not type=org');
 
-  const allRepos = await listOrgRepos(config.githubToken, entry.owner);
-  const includeAll =
-    entry.includeRepos.length === 0 || entry.includeRepos.includes('*');
+  const token = tokenForEntry(config, entry);
+  const entryConfig: ArchiveConfig = { ...config, githubToken: token };
+  const allRepos = await listOrgRepos(token, entry.owner);
+  const includeAll = entry.includeRepos.length === 0 || entry.includeRepos.includes('*');
 
   const repos = allRepos
     .filter((r) => !r.archived)
@@ -381,16 +503,12 @@ export async function archiveOrgEntry(
 
   for (const r of repos) {
     if (_progress) _progress.currentRepo = r.name;
-    const cacheKey = `${entry.owner}/${r.name}`;
+    const cacheKey = archiveCacheKey(entry.owner, r.name);
     const cached = cache[cacheKey];
     const archiveFilename = `${entry.owner}__${r.name}${config.encrypt ? '.tar.gz.unas' : '.tar.gz'}`;
 
     // --- Symlink shortcut: repo hasn't changed since last archive ---
-    if (
-      cached &&
-      cached.pushedAt === r.pushed_at &&
-      fs.existsSync(cached.archivePath)
-    ) {
+    if (cached && cached.pushedAt === r.pushed_at && fs.existsSync(cached.archivePath)) {
       try {
         const linkPath = symlinkRepo(cached.archivePath, runDir, archiveFilename);
         skipProgress(r.name);
@@ -403,7 +521,7 @@ export async function archiveOrgEntry(
 
     // --- Full archive ---
     try {
-      const dest = await archiveRepo(entry.owner, r.name, config, retention, runDir);
+      const dest = await archiveRepo(entry.owner, r.name, entryConfig, retention, runDir);
       cache[cacheKey] = { pushedAt: r.pushed_at, archivePath: dest };
       cacheChanged = true;
       advanceProgress(r.name, false);
@@ -420,8 +538,8 @@ export async function archiveOrgEntry(
 
   if (cacheChanged) saveArchiveCache(cache);
 
-  // Prune run folders beyond retention (also invalidates stale cache entries).
-  pruneOldRunDirs(config.baseDir, retention);
+  // Prune only this org's run folders. Another org's archives are left alone.
+  pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner });
   const errorRepos = results.filter((r) => r.status === 'error').map((r) => r.repo);
   completeProgress(runDir, errorRepos);
 
@@ -446,11 +564,12 @@ export interface RunRecord {
   errors: number;
   errorRepos: string[];
   status: 'ok' | 'partial' | 'failed';
+  /** Absent on archive runs recorded before restore existed. */
+  kind?: 'archive' | 'restore';
 }
 
 const RUNS_PATH =
-  process.env.ARCHIVE_RUNS_PATH ??
-  path.join(process.cwd(), 'config', 'archive-runs.json');
+  process.env.ARCHIVE_RUNS_PATH ?? path.join(process.cwd(), 'config', 'archive-runs.json');
 
 const MAX_RUNS = 200;
 
@@ -459,24 +578,30 @@ export function loadRunHistory(): RunRecord[] {
     if (fs.existsSync(RUNS_PATH)) {
       return JSON.parse(fs.readFileSync(RUNS_PATH, 'utf8')) as RunRecord[];
     }
-  } catch { /* fall through */ }
+  } catch {
+    /* fall through */
+  }
   return [];
 }
 
-function saveRunRecord(record: RunRecord): void {
+export function appendRunRecord(record: Omit<RunRecord, 'id'>): RunRecord {
+  const full: RunRecord = { ...record, id: crypto.randomUUID() };
   const dir = path.dirname(RUNS_PATH);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const existing = loadRunHistory();
-  existing.unshift(record); // newest first
+  existing.unshift(full); // newest first
   if (existing.length > MAX_RUNS) existing.length = MAX_RUNS;
   fs.writeFileSync(RUNS_PATH, JSON.stringify(existing, null, 2));
 
-  const errNote = record.errors ? `, ${record.errors} errors` : '';
-  void notifyRun('GitHub Archive', {
-    status: record.status,
-    message: `${record.label} — ${record.succeeded}/${record.total} archived${errNote}`,
-    durationMs: record.durationMs,
+  const errNote = full.errors ? `, ${full.errors} errors` : '';
+  const service = full.kind === 'restore' ? 'GitHub Restore' : 'GitHub Archive';
+  const verb = full.kind === 'restore' ? 'restored' : 'archived';
+  void notifyRun(service, {
+    status: full.status,
+    message: `${full.label} — ${full.succeeded}/${full.total} ${verb}${errNote}`,
+    durationMs: full.durationMs,
   });
+  return full;
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +610,7 @@ function saveRunRecord(record: RunRecord): void {
 
 export interface ArchiveProgress {
   entryId: string;
-  label: string;       // e.g. "myorg (org)" or "myorg/myrepo"
+  label: string; // e.g. "myorg (org)" or "myorg/myrepo"
   current: number;
   total: number;
   currentRepo: string;
@@ -493,6 +618,8 @@ export interface ArchiveProgress {
   skipped: number;
   done: boolean;
   startedAt: string;
+  kind: 'archive' | 'restore';
+  phase: string;
 }
 
 let _progress: ArchiveProgress | null = null;
@@ -501,8 +628,44 @@ export function getArchiveProgress(): ArchiveProgress | null {
   return _progress;
 }
 
-function startProgress(entryId: string, label: string, total: number): void {
-  _progress = { entryId, label, current: 0, total, currentRepo: '', errors: 0, skipped: 0, done: false, startedAt: new Date().toISOString() };
+/** Mark the in-memory progress row finished without writing run history. */
+export function markProgressDone(): void {
+  if (!_progress) return;
+  _progress.done = true;
+  _progress.current = Math.max(_progress.current, _progress.total || 1);
+}
+
+export function startProgress(
+  entryId: string,
+  label: string,
+  total: number,
+  kind: 'archive' | 'restore' = 'archive',
+): void {
+  _progress = {
+    entryId,
+    label,
+    current: 0,
+    total,
+    currentRepo: '',
+    errors: 0,
+    skipped: 0,
+    done: false,
+    startedAt: new Date().toISOString(),
+    kind,
+    phase: 'start',
+  };
+}
+
+export function patchProgress(
+  patch: Partial<
+    Pick<
+      ArchiveProgress,
+      'currentRepo' | 'phase' | 'current' | 'total' | 'errors' | 'skipped' | 'label'
+    >
+  >,
+): void {
+  if (!_progress) return;
+  Object.assign(_progress, patch);
 }
 
 function advanceProgress(repo: string, isError: boolean): void {
@@ -528,8 +691,7 @@ function completeProgress(runDir?: string, errorRepos?: string[]): void {
   const skipped = _progress.skipped;
   const total = _progress.total;
   const succeeded = total - errors - skipped;
-  const record: RunRecord = {
-    id: crypto.randomUUID(),
+  appendRunRecord({
     entryId: _progress.entryId,
     label: _progress.label,
     runDir: runDir ?? '',
@@ -542,8 +704,8 @@ function completeProgress(runDir?: string, errorRepos?: string[]): void {
     errors,
     errorRepos: errorRepos ?? [],
     status: errors === 0 ? 'ok' : succeeded === 0 ? 'failed' : 'partial',
-  };
-  saveRunRecord(record);
+    kind: _progress.kind,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -552,11 +714,7 @@ function completeProgress(runDir?: string, errorRepos?: string[]): void {
 
 const _tasks = new Map<string, cron.ScheduledTask>();
 
-function updateEntryStatus(
-  id: string,
-  status: 'ok' | 'error',
-  message: string,
-): void {
+function updateEntryStatus(id: string, status: 'ok' | 'error', message: string): void {
   const cfg = loadArchiveConfig();
   const entry = cfg.entries.find((e) => e.id === id);
   if (entry) {
@@ -573,9 +731,10 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
       startProgress(entry.id, `${entry.owner}/${entry.repo}`, 1);
       const retention = entry.retentionDays ?? config.retentionDays;
       if (!fs.existsSync(config.baseDir)) fs.mkdirSync(config.baseDir, { recursive: true });
-      const runDir = makeRunDir(config.baseDir, entry.repo);  // prefix = repo name
-      const dest = await archiveRepo(entry.owner, entry.repo!, config, retention, runDir);
-      pruneOldRunDirs(config.baseDir, retention);
+      const runDir = makeRunDir(config.baseDir, runDirPrefix(entry.owner, entry.repo));
+      const entryConfig: ArchiveConfig = { ...config, githubToken: tokenForEntry(config, entry) };
+      const dest = await archiveRepo(entry.owner, entry.repo!, entryConfig, retention, runDir);
+      pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner, repo: entry.repo });
       advanceProgress(entry.repo!, false);
       completeProgress(runDir, []);
       updateEntryStatus(entry.id, 'ok', dest);
@@ -596,7 +755,12 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
     updateEntryStatus(
       entry.id,
       'error',
-      err instanceof Error ? err.message : String(err),
+      redactSecrets(err instanceof Error ? err.message : String(err), [
+        config.githubToken,
+        config.restoreToken,
+        entry.token,
+        config.passphrase,
+      ]),
     );
   }
 }
@@ -616,7 +780,8 @@ export function startArchiveScheduler(config: ArchiveConfig): void {
       const latest = loadArchiveConfig();
       const latestEntry = latest.entries.find((e) => e.id === entry.id);
       if (!latestEntry?.enabled) return;
-      void runEntry(latestEntry, latest);
+      if (!tryBeginOperation('archive')) return;
+      void runEntry(latestEntry, latest).finally(() => endOperation());
     });
     _tasks.set(entry.id, task);
   }
@@ -627,23 +792,392 @@ export function stopArchiveScheduler(): void {
   _tasks.clear();
 }
 
+let _operation: 'archive' | 'restore' | null = null;
+
+/** Returns false when an archive or restore is already in progress. */
+export function tryBeginOperation(kind: 'archive' | 'restore'): boolean {
+  if (_operation) return false;
+  _operation = kind;
+  return true;
+}
+
+export function endOperation(): void {
+  _operation = null;
+}
+
 /** Run one entry immediately outside the scheduler (for manual trigger). */
 export async function runEntryNow(id: string): Promise<void> {
   const config = loadArchiveConfig();
   const entry = config.entries.find((e) => e.id === id);
   if (!entry) throw new Error(`No archive entry with id=${id}`);
-  await runEntry(entry, config);
+  if (!tryBeginOperation('archive')) {
+    throw new Error('An archive or restore is already running');
+  }
+  try {
+    await runEntry(entry, config);
+  } finally {
+    endOperation();
+  }
 }
 
 /** Run all enabled entries immediately. */
 export async function runAllNow(): Promise<void> {
-  const config = loadArchiveConfig();
-  for (const entry of config.entries.filter((e) => e.enabled)) {
-    await runEntry(entry, config);
+  if (!tryBeginOperation('archive')) {
+    throw new Error('An archive or restore is already running');
+  }
+  try {
+    const config = loadArchiveConfig();
+    for (const entry of config.entries.filter((e) => e.enabled)) {
+      await runEntry(entry, config);
+    }
+  } finally {
+    endOperation();
   }
 }
 
 /** Generate a new entry ID. */
 export function newEntryId(): string {
   return crypto.randomUUID();
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot browsing (restore)
+// ---------------------------------------------------------------------------
+
+const SNAPSHOT_FILE_RE = /^(.+?)__(.+)\.tar\.gz(\.unas)?$/;
+
+export interface SnapshotFile {
+  owner: string;
+  repo: string;
+  filename: string;
+  runName: string;
+  runDir: string;
+  linkPath: string;
+  resolvedPath: string;
+  encrypted: boolean;
+  symlinked: boolean;
+  bytes: number;
+  mtime: string;
+  /** Set when the symlink target is missing or escapes the archive base dir. */
+  broken: boolean;
+}
+
+export interface SnapshotRun {
+  runName: string;
+  runDir: string;
+  archivedAt: string | null;
+  repos: SnapshotFile[];
+}
+
+/**
+ * Resolve `candidate` and return it only when it stays inside `root`.
+ * Rejecting a `path.relative` result that starts with `..` or is absolute
+ * keeps a request path from leaving the archive directory.
+ */
+function confineToDir(root: string, candidate: string): string {
+  const base = path.resolve(root);
+  const target = path.resolve(candidate);
+  const rel = path.relative(base, target);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('path escapes outside the archive base directory');
+  }
+  return target;
+}
+
+export function runDirSortKey(name: string): number {
+  const m = /(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?/.exec(name);
+  if (!m) return 0;
+  const ms = m[5] ?? '000';
+  const t = new Date(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${ms}Z`).getTime();
+  return Number.isNaN(t) ? 0 : t;
+}
+
+function describeSnapshotFile(
+  baseDir: string,
+  runDir: string,
+  runName: string,
+  filename: string,
+): SnapshotFile | null {
+  const match = SNAPSHOT_FILE_RE.exec(filename);
+  if (!match) return null;
+  const linkPath = path.join(runDir, filename);
+  const owner = match[1];
+  const repo = match[2];
+  const base: SnapshotFile = {
+    owner,
+    repo,
+    filename,
+    runName,
+    runDir,
+    linkPath,
+    resolvedPath: linkPath,
+    encrypted: filename.endsWith('.unas'),
+    symlinked: false,
+    bytes: 0,
+    mtime: '',
+    broken: false,
+  };
+  let safeLink: string;
+  try {
+    safeLink = confineToDir(baseDir, linkPath);
+  } catch {
+    return { ...base, broken: true };
+  }
+  base.linkPath = safeLink;
+  base.resolvedPath = safeLink;
+  try {
+    const lst = fs.lstatSync(safeLink);
+    base.symlinked = lst.isSymbolicLink();
+    const resolvedRaw = fs.realpathSync(safeLink);
+    let resolved: string;
+    try {
+      resolved = confineToDir(baseDir, resolvedRaw);
+    } catch {
+      return { ...base, broken: true };
+    }
+    const st = fs.statSync(resolved);
+    return {
+      ...base,
+      resolvedPath: resolved,
+      encrypted: filename.endsWith('.unas') || resolved.endsWith('.unas'),
+      bytes: st.size,
+      mtime: st.mtime.toISOString(),
+    };
+  } catch {
+    return { ...base, broken: true };
+  }
+}
+
+/** Runs under baseDir, newest folder first. Symlinks are resolved to the real tarball. */
+export function listSnapshots(baseDir: string): SnapshotRun[] {
+  if (!baseDir || !fs.existsSync(baseDir)) return [];
+  const runs: SnapshotRun[] = [];
+  for (const ent of fs.readdirSync(baseDir, { withFileTypes: true })) {
+    if (!ent.isDirectory() || !parseDateFromRunDir(ent.name)) continue;
+    const runDir = path.join(baseDir, ent.name);
+    const repos: SnapshotFile[] = [];
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(runDir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const described = describeSnapshotFile(baseDir, runDir, ent.name, name);
+      if (described) repos.push(described);
+    }
+    repos.sort((a, b) => a.filename.localeCompare(b.filename));
+    const dated = parseDateFromRunDir(ent.name);
+    runs.push({
+      runName: ent.name,
+      runDir,
+      archivedAt: dated ? dated.toISOString() : null,
+      repos,
+    });
+  }
+  runs.sort((a, b) => runDirSortKey(b.runName) - runDirSortKey(a.runName));
+  return runs;
+}
+
+export interface ResolvedSnapshot {
+  owner: string;
+  repo: string;
+  filename: string;
+  runName: string;
+  runDir: string;
+  linkPath: string;
+  resolvedPath: string;
+  encrypted: boolean;
+  symlinked: boolean;
+}
+
+/** Resolve one snapshot, following a relative symlink, and refuse paths outside baseDir. */
+export function resolveSnapshot(
+  baseDir: string,
+  runDirInput: string,
+  filename: string,
+): ResolvedSnapshot {
+  if (!baseDir) throw new Error('Archive base dir is not configured');
+  if (!filename || path.basename(filename) !== filename || filename.includes('..')) {
+    throw new Error('Invalid snapshot filename');
+  }
+  const base = path.resolve(baseDir);
+  let runDir: string;
+  try {
+    runDir = confineToDir(
+      base,
+      path.isAbsolute(runDirInput) ? runDirInput : path.resolve(base, runDirInput),
+    );
+  } catch {
+    throw new Error('Run directory is outside the archive base directory');
+  }
+  const described = describeSnapshotFile(base, runDir, path.basename(runDir), filename);
+  if (!described) throw new Error('Snapshot filename must look like owner__repo.tar.gz');
+  if (!fs.existsSync(described.linkPath)) throw new Error('Snapshot not found');
+  if (described.broken || !described.resolvedPath) {
+    throw new Error('Snapshot symlink is broken or points outside the archive base directory');
+  }
+  return described;
+}
+
+// ---------------------------------------------------------------------------
+// Restore targets
+// ---------------------------------------------------------------------------
+
+export type RestoreTokenSource =
+  | 'request'
+  | 'restore-target'
+  | 'restore-token'
+  | 'org-entry'
+  | 'archive-token'
+  | 'none';
+
+export interface ResolvedRestoreToken {
+  token: string;
+  source: RestoreTokenSource;
+}
+
+/**
+ * Pick the token that may push to `targetOwner`.
+ * Per-target write token, then the global restore token, then an org entry's
+ * archive token, then the global archive token. The permission check still
+ * has to pass — a read-only archive token will fail that check clearly.
+ */
+export function resolveRestoreToken(
+  config: ArchiveConfig,
+  targetOwner: string,
+  explicit?: string,
+): ResolvedRestoreToken {
+  if (explicit && explicit !== '***' && explicit.trim()) {
+    return { token: explicit.trim(), source: 'request' };
+  }
+  const owner = targetOwner.toLowerCase();
+  const target = (config.restoreTargets ?? []).find((t) => t.owner.toLowerCase() === owner);
+  if (target?.token) return { token: target.token, source: 'restore-target' };
+  if (config.restoreToken) return { token: config.restoreToken, source: 'restore-token' };
+  const entry = config.entries.find(
+    (e) => e.type === 'org' && e.owner.toLowerCase() === owner && e.token,
+  );
+  if (entry?.token) return { token: entry.token, source: 'org-entry' };
+  if (config.githubToken) return { token: config.githubToken, source: 'archive-token' };
+  return { token: '', source: 'none' };
+}
+
+export interface RestoreTargetOption {
+  id: string;
+  owner: string;
+  ownerType: 'user' | 'org';
+  enterprise: string | null;
+  hasToken: boolean;
+  source: 'restore-target' | 'org-entry';
+}
+
+/** Dropdown options: explicit restore targets, plus org archive entries not already listed. */
+export function listRestoreTargetOptions(config: ArchiveConfig): RestoreTargetOption[] {
+  const options: RestoreTargetOption[] = [];
+  const seen = new Set<string>();
+  for (const target of config.restoreTargets ?? []) {
+    const key = target.owner.toLowerCase();
+    if (!target.owner || seen.has(key)) continue;
+    seen.add(key);
+    options.push({
+      id: target.id,
+      owner: target.owner,
+      ownerType: target.ownerType,
+      enterprise: target.enterprise,
+      hasToken: Boolean(target.token),
+      source: 'restore-target',
+    });
+  }
+  for (const entry of config.entries) {
+    if (entry.type !== 'org') continue;
+    const key = entry.owner.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    options.push({
+      id: entry.id,
+      owner: entry.owner,
+      ownerType: 'org',
+      enterprise: entry.enterprise ?? null,
+      hasToken: Boolean(entry.token),
+      source: 'org-entry',
+    });
+  }
+  return options;
+}
+
+/** True when restore may use this owner: the snapshot owner, a restore target, or an org entry. */
+export function isAllowedRestoreOwner(
+  config: ArchiveConfig,
+  sourceOwner: string,
+  targetOwner: string,
+): boolean {
+  if (targetOwner.toLowerCase() === sourceOwner.toLowerCase()) return true;
+  return listRestoreTargetOptions(config).some(
+    (t) => t.owner.toLowerCase() === targetOwner.toLowerCase(),
+  );
+}
+
+function normalizeEnterprise(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed ? trimmed.slice(0, 64) : null;
+}
+
+export function addRestoreTarget(input: {
+  owner: string;
+  ownerType: 'user' | 'org';
+  token?: string;
+  enterprise?: string | null;
+}): RestoreTarget {
+  const owner = input.owner?.trim();
+  if (!owner || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner)) {
+    throw new Error('owner must be a GitHub login (letters, numbers, hyphens)');
+  }
+  if (input.ownerType !== 'user' && input.ownerType !== 'org') {
+    throw new Error('ownerType must be "user" or "org"');
+  }
+  const config = loadArchiveConfig();
+  if ((config.restoreTargets ?? []).some((t) => t.owner.toLowerCase() === owner.toLowerCase())) {
+    throw new Error(`A restore target for ${owner} already exists`);
+  }
+  const target: RestoreTarget = {
+    id: crypto.randomUUID(),
+    owner,
+    ownerType: input.ownerType,
+    token: input.token?.trim() && input.token !== '***' ? input.token.trim() : '',
+    enterprise: normalizeEnterprise(input.enterprise),
+  };
+  config.restoreTargets = [...(config.restoreTargets ?? []), target];
+  saveArchiveConfig(config);
+  return { ...target, token: target.token ? '***' : '' };
+}
+
+export function updateRestoreTarget(
+  id: string,
+  patch: Partial<Pick<RestoreTarget, 'owner' | 'ownerType' | 'token' | 'enterprise'>>,
+): RestoreTarget {
+  const config = loadArchiveConfig();
+  const targets = config.restoreTargets ?? [];
+  const idx = targets.findIndex((t) => t.id === id);
+  if (idx === -1) throw new Error('Restore target not found');
+  const current = targets[idx];
+  const next: RestoreTarget = { ...current };
+  if (typeof patch.owner === 'string' && patch.owner.trim()) next.owner = patch.owner.trim();
+  if (patch.ownerType === 'user' || patch.ownerType === 'org') next.ownerType = patch.ownerType;
+  if (patch.token === '') next.token = '';
+  else if (typeof patch.token === 'string' && patch.token !== '***')
+    next.token = patch.token.trim();
+  if (patch.enterprise !== undefined) next.enterprise = normalizeEnterprise(patch.enterprise);
+  targets[idx] = next;
+  config.restoreTargets = targets;
+  saveArchiveConfig(config);
+  return { ...next, token: next.token ? '***' : '' };
+}
+
+export function removeRestoreTarget(id: string): void {
+  const config = loadArchiveConfig();
+  const before = (config.restoreTargets ?? []).length;
+  config.restoreTargets = (config.restoreTargets ?? []).filter((t) => t.id !== id);
+  if (config.restoreTargets.length === before) throw new Error('Restore target not found');
+  saveArchiveConfig(config);
 }
