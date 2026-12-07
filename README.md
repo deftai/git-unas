@@ -338,6 +338,12 @@ Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm
 
 ## Changelog
 
+### v1.3.20
+- **Restore file list on UniFi Drive** — snapshot containment checks compare `realpath` of the archive directory with `realpath` of the file. A base directory reached through a symlink or bind mount no longer marks every tarball broken.
+- **Broken snapshots** — the Restore tab says when files were found but all marked unreadable, and includes the reason.
+- **Failure logs** — archive and restore failures are written to stderr (tokens redacted) so they show up in `journalctl`.
+- **Retention** — pruning still runs when an org archive fails before it finishes, so old run folders are not kept forever by a failing job. Pruning itself matches `owner_YYYY-MM-DD_HH-MM-SS` folders (including the July layout) and is not blocked by a symlinked base directory.
+
 ### v1.3.19
 - **Restore to GitHub** — browse archive runs (symlinks resolved to the real tarball), pick a snapshot, and push `refs/heads/*` and `refs/tags/*` to the original owner or a pre-configured target org. Optional rename. Private repo by default. Decrypts `.unas` snapshots. Refuses a non-empty target unless force/overwrite is explicitly chosen; force never deletes refs. Detects an archived target and unarchives only on confirm. Dry-run lists the refs that would be pushed. Separate restore token; tokens are never returned unmasked. Git data only — issues, pull requests, releases, and settings are not restored.
 - **Multiple orgs** — org picker uses `/user/orgs` plus memberships, and a login can be typed when it is not listed. Optional per-org token because a fine-grained PAT covers one resource owner. Optional enterprise label is display-only. Run folders, cache keys, and retention are per owner so two orgs can both have a repo named `api`.

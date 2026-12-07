@@ -459,9 +459,12 @@ export async function archiveRepo(
     return tarPath;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      redactSecrets(message, [config.githubToken, config.restoreToken, config.passphrase]),
-    );
+    const redacted = redactSecrets(message, [
+      config.githubToken,
+      config.restoreToken,
+      config.passphrase,
+    ]);
+    throw new Error(redacted);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -483,6 +486,30 @@ export async function archiveOrgEntry(
 
   const token = tokenForEntry(config, entry);
   const entryConfig: ArchiveConfig = { ...config, githubToken: token };
+  const retention = entry.retentionDays ?? config.retentionDays;
+  try {
+    return await archiveOrgEntryBody(entry, config, entryConfig, token, retention);
+  } catch (err) {
+    logFailure(`archive org ${entry.owner}`, err, [token, config.githubToken, config.passphrase]);
+    throw err;
+  } finally {
+    // Retention must run even when listing or cloning fails. Otherwise a
+    // long-failing org keeps every historical run folder.
+    try {
+      pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner });
+    } catch (err) {
+      logFailure(`prune ${entry.owner}`, err);
+    }
+  }
+}
+
+async function archiveOrgEntryBody(
+  entry: ArchiveEntry,
+  config: ArchiveConfig,
+  entryConfig: ArchiveConfig,
+  token: string,
+  retention: number,
+): Promise<{ repo: string; status: 'ok' | 'error' | 'skipped'; message: string }[]> {
   const allRepos = await listOrgRepos(token, entry.owner);
   const includeAll = entry.includeRepos.length === 0 || entry.includeRepos.includes('*');
 
@@ -497,7 +524,6 @@ export async function archiveOrgEntry(
   // All repos in this org run share one timestamped folder prefixed with the org name.
   if (!fs.existsSync(config.baseDir)) fs.mkdirSync(config.baseDir, { recursive: true });
   const runDir = makeRunDir(config.baseDir, entry.owner);
-  const retention = entry.retentionDays ?? config.retentionDays;
   const cache = loadArchiveCache();
   let cacheChanged = false;
 
@@ -528,18 +554,22 @@ export async function archiveOrgEntry(
       results.push({ repo: r.name, status: 'ok', message: dest });
     } catch (err) {
       advanceProgress(r.name, true);
+      const message = err instanceof Error ? err.message : String(err);
+      logFailure(`archive ${entry.owner}/${r.name}`, new Error(message), [
+        token,
+        config.githubToken,
+        config.passphrase,
+      ]);
       results.push({
         repo: r.name,
         status: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message,
       });
     }
   }
 
   if (cacheChanged) saveArchiveCache(cache);
 
-  // Prune only this org's run folders. Another org's archives are left alone.
-  pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner });
   const errorRepos = results.filter((r) => r.status === 'error').map((r) => r.repo);
   completeProgress(runDir, errorRepos);
 
@@ -733,11 +763,18 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
       if (!fs.existsSync(config.baseDir)) fs.mkdirSync(config.baseDir, { recursive: true });
       const runDir = makeRunDir(config.baseDir, runDirPrefix(entry.owner, entry.repo));
       const entryConfig: ArchiveConfig = { ...config, githubToken: tokenForEntry(config, entry) };
-      const dest = await archiveRepo(entry.owner, entry.repo!, entryConfig, retention, runDir);
-      pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner, repo: entry.repo });
-      advanceProgress(entry.repo!, false);
-      completeProgress(runDir, []);
-      updateEntryStatus(entry.id, 'ok', dest);
+      try {
+        const dest = await archiveRepo(entry.owner, entry.repo!, entryConfig, retention, runDir);
+        advanceProgress(entry.repo!, false);
+        completeProgress(runDir, []);
+        updateEntryStatus(entry.id, 'ok', dest);
+      } finally {
+        try {
+          pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner, repo: entry.repo });
+        } catch (pruneErr) {
+          logFailure(`prune ${entry.owner}/${entry.repo}`, pruneErr);
+        }
+      }
     } else {
       const results = await archiveOrgEntry(entry, config);
       const errors = results.filter((r) => r.status === 'error');
@@ -752,16 +789,13 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
       }
     }
   } catch (err) {
-    updateEntryStatus(
-      entry.id,
-      'error',
-      redactSecrets(err instanceof Error ? err.message : String(err), [
-        config.githubToken,
-        config.restoreToken,
-        entry.token,
-        config.passphrase,
-      ]),
+    const secrets = [config.githubToken, config.restoreToken, entry.token, config.passphrase];
+    const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+    logFailure(
+      `archive entry ${entry.owner}${entry.repo ? '/' + entry.repo : ''}`,
+      new Error(message),
     );
+    updateEntryStatus(entry.id, 'error', message);
   }
 }
 
@@ -860,6 +894,8 @@ export interface SnapshotFile {
   mtime: string;
   /** Set when the symlink target is missing or escapes the archive base dir. */
   broken: boolean;
+  /** Why the snapshot was marked broken. Empty when it is readable. */
+  brokenReason?: string;
 }
 
 export interface SnapshotRun {
@@ -870,18 +906,42 @@ export interface SnapshotRun {
 }
 
 /**
- * Resolve `candidate` and return it only when it stays inside `root`.
- * Rejecting a `path.relative` result that starts with `..` or is absolute
- * keeps a request path from leaving the archive directory.
+ * Real path of an existing directory. Symlinks and bind-mount aliases in the
+ * configured baseDir (typical on UniFi Drive) are resolved so later checks
+ * compare the same path identity.
+ */
+function realpathDir(dir: string): string {
+  return fs.realpathSync(path.resolve(dir));
+}
+
+/**
+ * Resolve `candidate` against the real path of `root`.
+ * The candidate's parent is realpath'd so a file reached through a symlinked
+ * baseDir is not treated as outside that directory. A symlink at the candidate
+ * itself is not followed here; callers realpath the file and check again.
+ * `path.relative` results that start with `..` or are absolute are rejected.
  */
 function confineToDir(root: string, candidate: string): string {
-  const base = path.resolve(root);
-  const target = path.resolve(candidate);
+  const base = realpathDir(root);
+  const resolved = path.resolve(candidate);
+  const parent = path.dirname(resolved);
+  let realParent = parent;
+  try {
+    realParent = fs.realpathSync(parent);
+  } catch {
+    realParent = path.resolve(parent);
+  }
+  const target = path.join(realParent, path.basename(resolved));
   const rel = path.relative(base, target);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error('path escapes outside the archive base directory');
   }
   return target;
+}
+
+function logFailure(where: string, err: unknown, secrets?: Array<string | null | undefined>): void {
+  const raw = err instanceof Error ? err.message : String(err);
+  console.error(`[git-unas] ${where} failed: ${redactSecrets(raw, secrets)}`);
 }
 
 export function runDirSortKey(name: string): number {
@@ -920,8 +980,9 @@ function describeSnapshotFile(
   let safeLink: string;
   try {
     safeLink = confineToDir(baseDir, linkPath);
-  } catch {
-    return { ...base, broken: true };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { ...base, broken: true, brokenReason: reason };
   }
   base.linkPath = safeLink;
   base.resolvedPath = safeLink;
@@ -932,8 +993,13 @@ function describeSnapshotFile(
     let resolved: string;
     try {
       resolved = confineToDir(baseDir, resolvedRaw);
-    } catch {
-      return { ...base, broken: true };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return {
+        ...base,
+        broken: true,
+        brokenReason: `Resolved snapshot is outside the archive directory: ${reason}`,
+      };
     }
     const st = fs.statSync(resolved);
     return {
@@ -943,8 +1009,9 @@ function describeSnapshotFile(
       bytes: st.size,
       mtime: st.mtime.toISOString(),
     };
-  } catch {
-    return { ...base, broken: true };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { ...base, broken: true, brokenReason: `Could not read snapshot: ${reason}` };
   }
 }
 

@@ -1415,18 +1415,29 @@ async function loadRestoreSnapshots() {
     if (!r.ok) { msg('restore-msg', j.error || 'Could not list snapshots', false); return; }
     _restoreRuns = j.runs || [];
     const byRepo = new Map();
+    const brokenNotes = [];
     _restoreRuns.forEach(run => {
       (run.repos || []).forEach(repo => {
-        if (repo.broken) return;
+        if (repo.broken) {
+          brokenNotes.push(`${run.runName}/${repo.filename}: ${repo.brokenReason || 'unreadable'}`);
+          return;
+        }
         const key = restoreRepoKey(repo.owner, repo.repo);
         if (!byRepo.has(key)) byRepo.set(key, []);
         byRepo.get(key).push({ ...repo, runName: run.runName, archivedAt: run.archivedAt });
       });
     });
     const keys = [...byRepo.keys()].sort();
-    sel.innerHTML = keys.length
-      ? keys.map(k => `<option value="${escHtml(k)}">${escHtml(k)}</option>`).join('')
-      : '<option value="">No snapshots</option>';
+    if (!keys.length && brokenNotes.length) {
+      sel.innerHTML = '<option value="">Snapshots found but unreadable</option>';
+      const shown = brokenNotes.slice(0, 3).join(' | ');
+      const more = brokenNotes.length > 3 ? ` | …and ${brokenNotes.length - 3} more` : '';
+      msg('restore-msg', `Found ${brokenNotes.length} snapshot file(s), but all were marked broken. ${shown}${more}`, false);
+    } else {
+      sel.innerHTML = keys.length
+        ? keys.map(k => `<option value="${escHtml(k)}">${escHtml(k)}</option>`).join('')
+        : '<option value="">No snapshots</option>';
+    }
     _restoreByRepo = byRepo;
     if (keys.length) restoreSelectRepo();
   } catch {
