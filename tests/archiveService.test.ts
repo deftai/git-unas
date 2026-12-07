@@ -536,6 +536,134 @@ describe('snapshot resolution', () => {
   });
 });
 
+describe('symlinked baseDir', () => {
+  function linkedBase(): { real: string; link: string; cleanup: () => void } {
+    const real = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-real-'));
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-link-'));
+    const link = path.join(parent, 'Github');
+    fs.symlinkSync(real, link);
+    return {
+      real,
+      link,
+      cleanup: () => {
+        fs.rmSync(real, { recursive: true, force: true });
+        fs.rmSync(parent, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('lists and resolves a snapshot when baseDir is a symlink', async () => {
+    const { listSnapshots, resolveSnapshot } = await imp();
+    const { real, link, cleanup } = linkedBase();
+    const runName = 'deftai_2026-07-13_02-00-02';
+    const run = path.join(real, runName);
+    fs.mkdirSync(run);
+    const file = path.join(run, 'deftai__xBRIEF.tar.gz.unas');
+    fs.writeFileSync(file, 'cipher');
+    try {
+      const runs = listSnapshots(link);
+      expect(runs).toHaveLength(1);
+      expect(runs[0].repos).toHaveLength(1);
+      expect(runs[0].repos[0].broken).toBe(false);
+      expect(runs[0].repos[0].resolvedPath).toBe(fs.realpathSync(file));
+      const resolved = resolveSnapshot(
+        link,
+        path.join(link, runName),
+        'deftai__xBRIEF.tar.gz.unas',
+      );
+      expect(resolved.repo).toBe('xBRIEF');
+      expect(resolved.resolvedPath).toBe(fs.realpathSync(file));
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('still marks a symlink that leaves the real archive directory as broken', async () => {
+    const { listSnapshots } = await imp();
+    const { real, link, cleanup } = linkedBase();
+    const run = path.join(real, 'deftai_2026-12-07_15-28-53-445');
+    fs.mkdirSync(run);
+    const outside = path.join(os.tmpdir(), `git-unas-escape-${process.pid}-link`);
+    fs.writeFileSync(outside, 'nope');
+    fs.symlinkSync(outside, path.join(run, 'deftai__escape.tar.gz'));
+    try {
+      const repo = listSnapshots(link)[0].repos[0];
+      expect(repo.broken).toBe(true);
+      expect(repo.brokenReason).toMatch(/outside/);
+    } finally {
+      fs.unlinkSync(outside);
+      cleanup();
+    }
+  });
+
+  it('prunes a July deftai run through a symlinked baseDir and keeps another org', async () => {
+    const { pruneOldRunDirs } = await imp();
+    const { real, link, cleanup } = linkedBase();
+    const old = path.join(real, 'deftai_2026-07-13_02-00-02');
+    const recent = path.join(real, 'deft-internal_2026-12-07_15-28-53-445');
+    fs.mkdirSync(old);
+    fs.mkdirSync(recent);
+    fs.writeFileSync(path.join(old, 'deftai__xBRIEF.tar.gz.unas'), 'old');
+    try {
+      pruneOldRunDirs(link, 30, { owner: 'deftai' });
+      expect(fs.existsSync(old)).toBe(false);
+      expect(fs.existsSync(recent)).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe('retention when archive fails', () => {
+  it('still prunes old run folders when listing the org fails', async () => {
+    const { listOrgRepos } = jest.requireMock('../src/services/githubService') as {
+      listOrgRepos: jest.Mock;
+    };
+    listOrgRepos.mockRejectedValueOnce(new Error('GitHub down'));
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { archiveOrgEntry, loadArchiveConfig } = await imp();
+    const old = path.join(tmpDir, 'deftai_2026-07-13_02-00-02');
+    fs.mkdirSync(old);
+    const cfg = {
+      ...loadArchiveConfig(),
+      githubToken: 'tok-value',
+      baseDir: tmpDir,
+      retentionDays: 30,
+    };
+    try {
+      await expect(
+        archiveOrgEntry(
+          {
+            id: 'e',
+            type: 'org',
+            owner: 'deftai',
+            includeRepos: ['*'],
+            excludeRepos: [],
+            frequency: null,
+            retentionDays: null,
+            enabled: true,
+            lastRun: null,
+            lastStatus: null,
+            lastMessage: null,
+          },
+          cfg,
+        ),
+      ).rejects.toThrow(/GitHub down/);
+      expect(fs.existsSync(old)).toBe(false);
+      const logged = errSpy.mock.calls.map((call) => call.join(' ')).join('\n');
+      expect(logged).toMatch(/archive org deftai failed/);
+      expect(logged).not.toContain('tok-value');
+    } finally {
+      errSpy.mockRestore();
+      listOrgRepos.mockResolvedValue([
+        { name: 'repo-a', archived: false },
+        { name: 'repo-b', archived: false },
+        { name: 'old-repo', archived: true },
+      ]);
+    }
+  });
+});
+
 describe('maskedConfig', () => {
   it('masks archive, restore, entry, and per-target tokens', async () => {
     const { maskedConfig, loadArchiveConfig } = await imp();

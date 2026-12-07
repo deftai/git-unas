@@ -602,6 +602,7 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     return { ...base, warnings: reported, created, unarchived };
   } catch (err) {
     const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+    console.error(`[git-unas] restore ${label} failed: ${message}`);
     if (!dryRun) {
       try {
         appendRunRecord({
