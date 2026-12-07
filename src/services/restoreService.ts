@@ -278,6 +278,7 @@ async function materialize(
   encrypted: boolean,
   passphrase: string,
   workDir: string,
+  repoName: string,
   secrets: Array<string | null | undefined>,
 ): Promise<string> {
   let tarPath = resolvedPath;
@@ -300,14 +301,24 @@ async function materialize(
   const extractDir = path.join(workDir, 'extract');
   fs.mkdirSync(extractDir, { recursive: true });
   await runCommand('tar', ['-xf', tarPath, '-C', extractDir], secrets);
-  const gitName = fs.readdirSync(extractDir).find((name) => name.endsWith('.git'));
+  const names = fs.readdirSync(extractDir);
+  const preferred = `${repoName}.git`;
+  // Prefer the mirror this archive was built from. AppleDouble files such as
+  // `._repo.git` also end in `.git` and must not be chosen instead.
+  const gitName = names.includes(preferred)
+    ? preferred
+    : names.find((name) => name.endsWith('.git') && !name.startsWith('._'));
   if (!gitName) {
     throw new RestoreBlockedError(
       'BAD_SNAPSHOT',
       'Snapshot does not contain a git mirror directory',
     );
   }
-  return path.join(extractDir, gitName);
+  const gitDir = path.join(extractDir, gitName);
+  if (!fs.statSync(gitDir).isDirectory()) {
+    throw new RestoreBlockedError('BAD_SNAPSHOT', 'Snapshot git mirror is not a directory');
+  }
+  return gitDir;
 }
 
 async function readRefs(
@@ -464,6 +475,7 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       snapshot.encrypted,
       passphrase,
       workDir,
+      snapshot.repo,
       secrets,
     );
     note({ phase: 'refs' });

@@ -323,6 +323,27 @@ describe('executeRestore', () => {
 });
 
 describe('previewRestore', () => {
+  it('uses repo.git and ignores an AppleDouble sibling', async () => {
+    const { restore, runDir } = await setup();
+    let gitDir = '';
+    activeSpawn.mockImplementation((cmd: string, args: readonly string[]) => {
+      const list = [...args];
+      if (cmd === 'tar') {
+        const dest = list[list.indexOf('-C') + 1];
+        fs.mkdirSync(path.join(dest, '._api.git'));
+        fs.mkdirSync(path.join(dest, 'api.git'));
+        return fakeProc(0);
+      }
+      if (list.includes('-C')) gitDir = list[list.indexOf('-C') + 1];
+      if (list.includes('for-each-ref')) return fakeProc(0, 'refs/heads/main\n');
+      if (list.includes('symbolic-ref')) return fakeProc(0, 'main\n');
+      return fakeProc(0);
+    });
+    const result = await restore.previewRestore(baseInput(runDir));
+    expect(result.refs).toContain('refs/heads/main');
+    expect(path.basename(gitDir)).toBe('api.git');
+  });
+
   it('does not wait on the archive lock', async () => {
     const { restore, runDir, archive } = await setup();
     expect(archive.tryBeginOperation('archive')).toBe(true);

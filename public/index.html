@@ -1447,6 +1447,7 @@ function restoreSelectRepo() {
     return `<option value="${i}"${i === 0 ? ' selected' : ''}>${escHtml(label)}</option>`;
   }).join('');
   sel._snaps = snaps;
+  document.getElementById('restore-unarchive').checked = false;
   const [owner, repo] = key.split('/');
   document.getElementById('restore-repo-name').value = repo || '';
   fillRestoreTargets(owner || '');
@@ -1480,6 +1481,7 @@ function fillRestoreTargets(sourceOwner) {
 }
 
 function restoreSelectTarget() {
+  document.getElementById('restore-unarchive').checked = false;
   const sel = document.getElementById('restore-target');
   const opt = sel.selectedOptions && sel.selectedOptions[0];
   const type = opt ? (opt.getAttribute('data-type') || 'org') : 'org';
@@ -1536,8 +1538,8 @@ async function restorePreview() {
   if (!body || !body.targetOwner || !body.targetRepo) { msg('restore-msg', 'Choose a snapshot and a target', false); return; }
   msg('restore-msg', 'Previewing…', true);
   const r = await post('api/archive/restore/preview', body);
-  if (!r.ok && !r.data.refs) {
-    msg('restore-msg', r.data.error || 'Preview failed', false);
+  if (!r.ok || !r.data || !Array.isArray(r.data.refs)) {
+    msg('restore-msg', (r.data && r.data.error) || 'Preview failed', false);
     if (r.data.code === 'ARCHIVED') {
       document.getElementById('restore-archived-box').style.display = 'block';
       document.getElementById('restore-archived-text').textContent = r.data.error;
@@ -1554,6 +1556,12 @@ function restoreConfirmUnarchive() {
 }
 
 let _restorePoll = null;
+function stopRestorePolling() {
+  if (_restorePoll) clearInterval(_restorePoll);
+  _restorePoll = null;
+  const wrap = document.getElementById('restore-progress-wrap');
+  if (wrap) wrap.classList.remove('on');
+}
 function startRestorePolling() {
   const wrap = document.getElementById('restore-progress-wrap');
   wrap.classList.add('on');
@@ -1561,18 +1569,17 @@ function startRestorePolling() {
   _restorePoll = setInterval(async () => {
     try {
       const r = await fetch('api/archive/progress');
-      const p = await r.json();
-      if (!p || p.kind !== 'restore') return;
+      const p = r.ok ? await r.json() : null;
+      if (!p || p.kind !== 'restore') { stopRestorePolling(); return; }
       document.getElementById('restore-progress-label').textContent = p.label || 'Restoring…';
       document.getElementById('restore-progress-phase').textContent = p.phase || '';
       const pc = p.done ? 100 : Math.min(90, (p.current || 0) * 50);
       document.getElementById('restore-progress-fill').style.width = pc + '%';
       if (p.done) {
-        clearInterval(_restorePoll);
-        wrap.classList.remove('on');
+        stopRestorePolling();
         loadArchHistory();
       }
-    } catch { clearInterval(_restorePoll); }
+    } catch { stopRestorePolling(); }
   }, 1500);
 }
 
@@ -1586,7 +1593,7 @@ async function restoreExecute() {
   const r = await post('api/archive/restore', body);
   btn.disabled = false;
   if (!r.ok) {
-    document.getElementById('restore-progress-wrap').classList.remove('on');
+    stopRestorePolling();
     msg('restore-msg', r.data.error || 'Restore failed', false);
     if (r.data.code === 'ARCHIVED') {
       document.getElementById('restore-archived-box').style.display = 'block';
@@ -1594,6 +1601,7 @@ async function restoreExecute() {
     }
     return;
   }
+  document.getElementById('restore-unarchive').checked = false;
   renderRestorePreview(r.data);
   const warn = (r.data.warnings || []).join(' ');
   msg('restore-msg', warn ? `Restored with a warning: ${warn}` : `Restored ${body.targetOwner}/${body.targetRepo}`, !warn);
