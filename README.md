@@ -14,7 +14,8 @@ Served on `127.0.0.1:7892` and exposed via nginx at `https://<device>/git-unas/`
 | **Tar Archive** | Create compressed (gzip) or uncompressed archives; extract existing archives. |
 | **Encryption** | AES-256-GCM file encryption with PBKDF2 key derivation. `.unas` format. |
 | **Scheduled Backup** | Cron-driven tar + rotate: configurable 24h time, day-of-week selection, keep-N rolling retention. |
-| **GitHub Archive** | Mirror GitHub repos and orgs via `git clone --mirror`. Hourly / daily / weekly / monthly schedule per entry. 1–180 day retention with per-entry override. Optional AES-256-GCM encryption. Symlink-based incremental runs — only re-clones repos with new commits. |
+| **GitHub Archive** | Mirror GitHub repos and orgs via `git clone --mirror`. Several orgs, each with its own token if needed. Hourly / daily / weekly / monthly schedule per entry. 1–180 day retention with per-entry override. Optional AES-256-GCM encryption. Symlink-based incremental runs — only re-clones repos with new commits. |
+| **GitHub Restore** | Push a snapshot back to GitHub: the original owner or a pre-configured target org (for example deftai → deft-internal). Repo name can change. Private by default. Branches and tags only — not issues, pull requests, releases, or settings. |
 
 ---
 
@@ -25,7 +26,7 @@ Served on `127.0.0.1:7892` and exposed via nginx at `https://<device>/git-unas/`
 SSH to your UNAS device as root and run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/demiurge28/git-unas/main/gh-pages/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/deftai/git-unas/main/gh-pages/install.sh | sh
 ```
 
 The installer:
@@ -40,7 +41,7 @@ The admin UI is then available at `https://<device-ip>/git-unas/`.
 
 ```sh
 VER=1.3.18
-curl -fsSL -O https://github.com/demiurge28/git-unas/releases/download/v${VER}/git-unas_${VER}_arm64.deb
+curl -fsSL -O https://github.com/deftai/git-unas/releases/download/v${VER}/git-unas_${VER}_arm64.deb
 dpkg -i git-unas_${VER}_arm64.deb
 ```
 
@@ -81,15 +82,21 @@ git-unas (Node.js/TypeScript — single ARM64 binary)
   ├── GET  /api/schedule              → current config + next run + backup list
   ├── POST /api/schedule              → update config + restart cron
   ├── POST /api/schedule/run          → immediate backup trigger
-  ├── GET  /api/archive/config        → GitHub archive settings (token masked)
+  ├── GET  /api/archive/config        → GitHub archive settings (tokens masked)
   ├── POST /api/archive/config        → save settings + restart archive scheduler
-  ├── GET  /api/archive/orgs          → list GitHub orgs via API
+  ├── GET  /api/archive/orgs          → orgs the token can see (/user/orgs + memberships)
   ├── GET  /api/archive/repos?org=    → list repos in org or user repos
+  ├── POST /api/archive/repos/query   → same, with an optional per-org token in the body
   ├── GET  /api/archive/status        → entries with next run + last status
-  ├── POST /api/archive/entries       → add repo or org entry
+  ├── POST /api/archive/entries       → add repo or org entry (optional per-org token)
   ├── PATCH/DELETE /api/archive/entries/:id
   ├── POST /api/archive/run           → archive all enabled entries now
-  └── POST /api/archive/run/:id       → archive one entry now
+  ├── POST /api/archive/run/:id       → archive one entry now
+  ├── GET  /api/archive/snapshots     → runs and repos, symlinks resolved
+  ├── GET/POST /api/archive/restore-targets
+  ├── PATCH/DELETE /api/archive/restore-targets/:id
+  ├── POST /api/archive/restore/preview → refs that would be pushed; no write
+  └── POST /api/archive/restore       → decrypt, extract, push heads and tags
 
 Persistence
   /etc/git-unas/schedule.json         ← scheduled backup config
@@ -156,11 +163,21 @@ ARCHIVE_RUNS_PATH=/etc/git-unas/archive-runs.json
 ```json
 {
   "githubToken": "ghp_...",
+  "restoreToken": "",
   "baseDir": "/mnt/nas/github-archives",
   "defaultFrequency": "daily",
   "retentionDays": 30,
   "encrypt": false,
   "passphrase": "",
+  "restoreTargets": [
+    {
+      "id": "uuid",
+      "owner": "deft-internal",
+      "ownerType": "org",
+      "token": "",
+      "enterprise": "deftai"
+    }
+  ],
   "entries": [
     {
       "id": "uuid",
@@ -174,12 +191,14 @@ ARCHIVE_RUNS_PATH=/etc/git-unas/archive-runs.json
     {
       "id": "uuid",
       "type": "org",
-      "owner": "myorg",
+      "owner": "deftai",
       "includeRepos": ["*"],
       "excludeRepos": ["archived-repo"],
       "frequency": "weekly",
       "retentionDays": 90,
-      "enabled": true
+      "enabled": true,
+      "token": null,
+      "enterprise": "deftai"
     }
   ]
 }
@@ -187,8 +206,43 @@ ARCHIVE_RUNS_PATH=/etc/git-unas/archive-runs.json
 
 `frequency` — `"hourly"` / `"daily"` / `"weekly"` / `"monthly"` or `null` to inherit the global default.
 `retentionDays` — `1`–`180` or `null` to inherit the global default (30).
+`enterprise` — optional label used only to group orgs in the UI. It is not sent to GitHub and is not part of archive paths.
+`token` on an org entry — optional. Use it when the global token cannot read that org.
+`restoreTargets` — owners a snapshot may be pushed into besides its original owner. Each target can carry its own write token. `enterprise` here is the same display-only label.
 
-All settings are managed via the admin UI. Changes take effect immediately without a service restart.
+Run folders are `<owner>_YYYY-MM-DD_HH-MM-SS-mmm/` for an org and `<owner>__<repo>_YYYY-MM-DD_HH-MM-SS-mmm/` for a single repo. Files inside are `<owner>__<repo>.tar.gz` (or `.tar.gz.unas`). The cache key is `owner/repo`. Retention deletes only that owner's folders, so two orgs that both have a repo named `api` do not collide and do not prune each other.
+
+All settings are managed via the admin UI. Changes take effect immediately without a service restart. Tokens are stored on the device and are masked (`***`) in every API response.
+
+### Token permissions
+
+A fine-grained personal access token has one resource owner: one user or one organization. GitHub's multi-org fine-grained tokens are an enterprise preview and are not generally available, so git-unas stores a token per org entry and per restore target. A classic token with the `repo` scope can see every org the user belongs to, subject to each org's token policy.
+
+Enterprise org listing (`GET /enterprises/{enterprise}/organizations`) is not called. It needs an enterprise admin scope. The org picker uses `GET /user/orgs` and `GET /user/memberships/orgs`. If memberships returns 403, the `/user/orgs` list is kept. An org that does not appear can be added by typing its login.
+
+| Action | Fine-grained | Classic |
+|---|---|---|
+| Archive (clone) | Resource owner = that org. Repository: **Contents: read**, **Metadata: read**. | `repo` |
+| List orgs | No extra org-admin scope. `/user/orgs` is enough. | authenticated user |
+| Restore into an existing repo | Resource owner = the target. **Contents: write**. **Administration: write** to set the default branch or unarchive. | `repo`, and admin on the repo to change settings |
+| Create the target repo | **Administration: write** on the target owner, and the user must be allowed to create repositories there. | `repo` |
+
+`admin:org` and enterprise admin are not required.
+
+The restore token is separate from the archive token so a read-only archive token never needs write access. Resolution order for a push: one-off token typed at restore time, then the target's token, then the global restore token, then the org entry's token, then the archive token. Before any push, git-unas asks GitHub whether that token can create or push in the target org and stops with the reason if it cannot.
+
+### Restore
+
+Restore copies git objects only: commits, branches (`refs/heads/*`), and tags (`refs/tags/*`). Issues, pull requests, releases, wikis, and repository settings are not in the archive and are not restored. `refs/pull/*` is not pushed. The push uses explicit refspecs, not `git push --mirror`, because GitHub rejects pull-request refs and `--mirror` would delete refs that exist only on the target.
+
+Pick a snapshot (the latest is selected by default; symlinks are followed to the real tarball). The target dropdown lists the snapshot's owner plus every restore target and org archive entry, grouped by the optional enterprise label. The source owner is the default. The repo name can be changed, so a `deftai` repo can be restored into `deft-internal` under the same or a different name.
+
+- Encrypted `.unas` snapshots are decrypted with the saved archive passphrase, or one entered for that restore.
+- A missing target is created as a **private** repository unless you choose public or turn creation off.
+- A non-empty target is refused unless **Force / overwrite** is checked. That option is destructive: it replaces branches and tags that exist in both places. It never deletes refs that exist only on the target.
+- If the target exists but is archived, restore stops and the UI offers to unarchive it. Unarchive runs only after you confirm.
+- Preview lists the refs that would be pushed and does not create, unarchive, or push.
+- The temp directory is removed when the restore finishes. The run is recorded in History.
 
 ---
 
@@ -202,7 +256,7 @@ All settings are managed via the admin UI. Changes take effect immediately witho
 ### Setup
 
 ```sh
-git clone https://github.com/demiurge28/git-unas
+git clone https://github.com/deftai/git-unas
 cd git-unas
 npm install
 ```
@@ -253,12 +307,16 @@ git push origin v1.1.0
 
 ## Tests
 
-147 tests across 10 suites (all passing on main):
+207 tests across 15 suites. Restore and multi-org coverage includes symlink resolution, decrypt-then-extract, the heads/tags refspecs (no `--mirror`, no `--prune`), the non-empty-target guard, cross-org restore into a configured target, and two orgs archiving a repo of the same name.
+
+The older suite list:
 
 | Suite | Tests | Coverage |
 |---|---|---|
-| `archiveService` | 34 | config, pruning, filename parsing, retention, scheduler |
-| `archiveRoute` | 20 | all endpoints, validation, token preservation, entry CRUD |
+| `archiveService` |  | config, per-org retention, symlink incremental runs, snapshot resolution |
+| `archiveRoute` |  | archive endpoints plus restore preview/execute and masked tokens |
+| `restoreService` |  | decrypt-then-extract, refspecs, non-empty guard, cross-org target |
+| `githubService` |  | visible orgs, create/push permission, private repo create |
 | `scheduleService` | 22 | config, backup rotation, cron, next-run date |
 | `scheduleRoute` | 12 | GET/POST /api/schedule, validation, immediate run |
 | `encryptService` | 11 | round-trip text/binary/empty, magic bytes, wrong passphrase |
@@ -279,6 +337,12 @@ npm test
 Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm64). The binary is a self-contained Node.js 22 executable — no Node.js installation required on the device.
 
 ## Changelog
+
+### v1.3.19
+- **Restore to GitHub** — browse archive runs (symlinks resolved to the real tarball), pick a snapshot, and push `refs/heads/*` and `refs/tags/*` to the original owner or a pre-configured target org. Optional rename. Private repo by default. Decrypts `.unas` snapshots. Refuses a non-empty target unless force/overwrite is explicitly chosen; force never deletes refs. Detects an archived target and unarchives only on confirm. Dry-run lists the refs that would be pushed. Separate restore token; tokens are never returned unmasked. Git data only — issues, pull requests, releases, and settings are not restored.
+- **Multiple orgs** — org picker uses `/user/orgs` plus memberships, and a login can be typed when it is not listed. Optional per-org token because a fine-grained PAT covers one resource owner. Optional enterprise label is display-only. Run folders, cache keys, and retention are per owner so two orgs can both have a repo named `api`.
+- **Token docs** — archive needs Contents: read and Metadata: read (or classic `repo`). Restore needs Contents: write and Administration: write on the target. `admin:org` and enterprise admin are not required.
+- Package version only. No tag and no release.
 
 ### v1.1.12
 - **Symlink-based incremental archiving** — `archive-cache.json` stores `pushed_at` per repo; unchanged repos create a relative symlink to the previous real archive instead of re-cloning; 62/64 repos symlinked on a typical daily run (3s vs 4+ minutes)

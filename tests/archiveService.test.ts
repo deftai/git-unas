@@ -39,6 +39,8 @@ let tmpDir: string;
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-arch-test-'));
   process.env.ARCHIVE_CONFIG_PATH = path.join(tmpDir, 'archive-config.json');
+  process.env.ARCHIVE_CACHE_PATH = path.join(tmpDir, 'archive-cache.json');
+  process.env.ARCHIVE_RUNS_PATH = path.join(tmpDir, 'archive-runs.json');
   mockSpawn.mockReset();
   jest.resetModules();
 });
@@ -46,6 +48,8 @@ beforeEach(() => {
 afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
   delete process.env.ARCHIVE_CONFIG_PATH;
+  delete process.env.ARCHIVE_CACHE_PATH;
+  delete process.env.ARCHIVE_RUNS_PATH;
 });
 
 async function imp() {
@@ -103,8 +107,13 @@ describe('maskedConfig', () => {
   it('replaces non-empty token and passphrase with ***', async () => {
     const { maskedConfig } = await imp();
     const masked = maskedConfig({
-      githubToken: 'realtoken', passphrase: 'secret',
-      baseDir: '/a', defaultFrequency: 'daily', retentionDays: 30, encrypt: false, entries: [],
+      githubToken: 'realtoken',
+      passphrase: 'secret',
+      baseDir: '/a',
+      defaultFrequency: 'daily',
+      retentionDays: 30,
+      encrypt: false,
+      entries: [],
     });
     expect(masked.githubToken).toBe('***');
     expect(masked.passphrase).toBe('***');
@@ -113,8 +122,13 @@ describe('maskedConfig', () => {
   it('keeps empty token as empty', async () => {
     const { maskedConfig } = await imp();
     const masked = maskedConfig({
-      githubToken: '', passphrase: '',
-      baseDir: '/a', defaultFrequency: 'daily', retentionDays: 30, encrypt: false, entries: [],
+      githubToken: '',
+      passphrase: '',
+      baseDir: '/a',
+      defaultFrequency: 'daily',
+      retentionDays: 30,
+      encrypt: false,
+      entries: [],
     });
     expect(masked.githubToken).toBe('');
     expect(masked.passphrase).toBe('');
@@ -127,9 +141,9 @@ describe('maskedConfig', () => {
 
 describe('frequencyToCron', () => {
   it.each([
-    ['hourly',  '0 * * * *'],
-    ['daily',   '0 2 * * *'],
-    ['weekly',  '0 2 * * 0'],
+    ['hourly', '0 * * * *'],
+    ['daily', '0 2 * * *'],
+    ['weekly', '0 2 * * 0'],
     ['monthly', '0 2 1 * *'],
   ] as const)('%s → %s', async (freq, expected) => {
     const { frequencyToCron } = await imp();
@@ -308,9 +322,11 @@ describe('archiveRepo', () => {
   it('calls git clone --mirror then tar', async () => {
     // jest.resetModules() in beforeEach creates a fresh spawn mock; retrieve it
     // via requireMock so we're controlling the same instance archiveService uses.
-    const { spawn: freshSpawn } = jest.requireMock('child_process') as { spawn: jest.MockedFunction<typeof spawn> };
+    const { spawn: freshSpawn } = jest.requireMock('child_process') as {
+      spawn: jest.MockedFunction<typeof spawn>;
+    };
     freshSpawn
-      .mockReturnValueOnce(fakeProc(0))  // git clone
+      .mockReturnValueOnce(fakeProc(0)) // git clone
       .mockReturnValueOnce(fakeProc(0)); // tar
 
     const { archiveRepo, loadArchiveConfig } = await imp();
@@ -329,12 +345,16 @@ describe('archiveRepo', () => {
     expect(dest.startsWith(tmpDir)).toBe(true);
     const runDir = path.dirname(dest);
     expect(path.dirname(runDir)).toBe(tmpDir);
-    // Folder name: repo_YYYY-MM-DD_HH-MM-SS
-    expect(path.basename(runDir)).toMatch(/^repo_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$/);
+    // Folder name includes the owner so two orgs can archive a repo of the same name.
+    expect(path.basename(runDir)).toMatch(
+      /^owner__repo_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}(?:-\d+)?$/,
+    );
   });
 
   it('rejects when git clone fails', async () => {
-    const { spawn: freshSpawn } = jest.requireMock('child_process') as { spawn: jest.MockedFunction<typeof spawn> };
+    const { spawn: freshSpawn } = jest.requireMock('child_process') as {
+      spawn: jest.MockedFunction<typeof spawn>;
+    };
     freshSpawn.mockReturnValueOnce(fakeProc(1, '', 'auth failed'));
     const { archiveRepo, loadArchiveConfig } = await imp();
     const cfg = { ...loadArchiveConfig(), githubToken: 'tok', baseDir: tmpDir };
@@ -351,8 +371,13 @@ describe('startArchiveScheduler / stopArchiveScheduler', () => {
     const { startArchiveScheduler, stopArchiveScheduler } = await imp();
     expect(() =>
       startArchiveScheduler({
-        githubToken: 'tok', baseDir: tmpDir, defaultFrequency: 'daily',
-        retentionDays: 30, encrypt: false, passphrase: '', entries: [],
+        githubToken: 'tok',
+        baseDir: tmpDir,
+        defaultFrequency: 'daily',
+        retentionDays: 30,
+        encrypt: false,
+        passphrase: '',
+        entries: [],
       }),
     ).not.toThrow();
     stopArchiveScheduler();
@@ -366,6 +391,195 @@ describe('startArchiveScheduler / stopArchiveScheduler', () => {
 
   it('stopArchiveScheduler is idempotent', async () => {
     const { stopArchiveScheduler } = await imp();
-    expect(() => { stopArchiveScheduler(); stopArchiveScheduler(); }).not.toThrow();
+    expect(() => {
+      stopArchiveScheduler();
+      stopArchiveScheduler();
+    }).not.toThrow();
+  });
+});
+
+describe('multi-org archive identity', () => {
+  const orgEntry = (owner: string, token: string) => ({
+    id: owner,
+    type: 'org' as const,
+    owner,
+    includeRepos: ['*'],
+    excludeRepos: [] as string[],
+    frequency: null,
+    retentionDays: null,
+    enabled: true,
+    lastRun: null,
+    lastStatus: null,
+    lastMessage: null,
+    token,
+    enterprise: 'deftai',
+  });
+
+  it('keeps cache keys, filenames, and retention distinct when two orgs share a repo name', async () => {
+    const { listOrgRepos } = jest.requireMock('../src/services/githubService') as {
+      listOrgRepos: jest.Mock;
+    };
+    listOrgRepos.mockImplementation(async (_token: string, org: string) => [
+      { name: 'api', archived: false, pushed_at: `push-${org}` },
+    ]);
+    const { spawn: freshSpawn } = jest.requireMock('child_process') as { spawn: jest.Mock };
+    freshSpawn.mockImplementation(() => fakeProc(0));
+
+    const { archiveOrgEntry, loadArchiveCache, pruneOldRunDirs, loadArchiveConfig } = await imp();
+    const cfg = {
+      ...loadArchiveConfig(),
+      githubToken: 'global-token-xxxxxxxx',
+      baseDir: tmpDir,
+      encrypt: false,
+      passphrase: '',
+    };
+
+    await archiveOrgEntry(orgEntry('deftai', 'token-deftai-aaaa'), cfg);
+    await archiveOrgEntry(orgEntry('deft-internal', 'token-internal-bbbb'), cfg);
+
+    const cache = loadArchiveCache();
+    expect(Object.keys(cache).sort()).toEqual(['deft-internal/api', 'deftai/api']);
+    expect(cache['deftai/api'].archivePath).not.toBe(cache['deft-internal/api'].archivePath);
+    expect(cache['deftai/api'].archivePath).toContain(`${path.sep}deftai__api.tar.gz`);
+    expect(cache['deft-internal/api'].archivePath).toContain(
+      `${path.sep}deft-internal__api.tar.gz`,
+    );
+    expect(path.basename(path.dirname(cache['deftai/api'].archivePath))).toMatch(/^deftai_/);
+    expect(path.basename(path.dirname(cache['deft-internal/api'].archivePath))).toMatch(
+      /^deft-internal_/,
+    );
+
+    const gitUrls = freshSpawn.mock.calls
+      .filter((call) => call[0] === 'git')
+      .map((call) => (call[1] as string[]).join(' '));
+    expect(
+      gitUrls.some(
+        (line) => line.includes('token-deftai-aaaa') && line.includes('github.com/deftai/api.git'),
+      ),
+    ).toBe(true);
+    expect(
+      gitUrls.some(
+        (line) =>
+          line.includes('token-internal-bbbb') && line.includes('github.com/deft-internal/api.git'),
+      ),
+    ).toBe(true);
+
+    const oldDeftai = path.join(tmpDir, 'deftai_2000-01-01_00-00-00');
+    const oldInternal = path.join(tmpDir, 'deft-internal_2000-01-01_00-00-00');
+    fs.mkdirSync(oldDeftai);
+    fs.mkdirSync(oldInternal);
+    fs.writeFileSync(path.join(oldDeftai, 'deftai__api.tar.gz'), 'old');
+    fs.writeFileSync(path.join(oldInternal, 'deft-internal__api.tar.gz'), 'keep');
+    pruneOldRunDirs(tmpDir, 30, { owner: 'deftai' });
+    expect(fs.existsSync(oldDeftai)).toBe(false);
+    expect(fs.existsSync(oldInternal)).toBe(true);
+
+    listOrgRepos.mockReset();
+    listOrgRepos.mockResolvedValue([
+      { name: 'repo-a', archived: false },
+      { name: 'repo-b', archived: false },
+      { name: 'old-repo', archived: true },
+    ]);
+  });
+
+  it('symlinks an unchanged repo onto the previous real archive', async () => {
+    const { listOrgRepos } = jest.requireMock('../src/services/githubService') as {
+      listOrgRepos: jest.Mock;
+    };
+    listOrgRepos.mockResolvedValue([{ name: 'api', archived: false, pushed_at: 'same-push' }]);
+    const { spawn: freshSpawn } = jest.requireMock('child_process') as { spawn: jest.Mock };
+    freshSpawn.mockImplementation((cmd: string, args: string[]) => {
+      if (cmd === 'tar') fs.writeFileSync(args[1], 'tar');
+      return fakeProc(0);
+    });
+
+    const { archiveOrgEntry, loadArchiveConfig, loadArchiveCache } = await imp();
+    const cfg = { ...loadArchiveConfig(), githubToken: 'tok', baseDir: tmpDir };
+    const entry = orgEntry('deftai', '');
+    await archiveOrgEntry(entry, cfg);
+    const real = loadArchiveCache()['deftai/api'].archivePath;
+    const callsAfterFirst = freshSpawn.mock.calls.length;
+    await archiveOrgEntry(entry, cfg);
+    expect(freshSpawn.mock.calls.length).toBe(callsAfterFirst);
+
+    const links = fs
+      .readdirSync(tmpDir)
+      .map((name) => path.join(tmpDir, name, 'deftai__api.tar.gz'))
+      .filter((file) => fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink());
+    expect(links.length).toBe(1);
+    expect(fs.realpathSync(links[0])).toBe(fs.realpathSync(real));
+  });
+});
+
+describe('snapshot resolution', () => {
+  it('resolves a relative symlink to the real tarball and rejects links that escape baseDir', async () => {
+    const { resolveSnapshot } = await imp();
+    const older = path.join(tmpDir, 'deftai_2026-01-01_00-00-00');
+    const newer = path.join(tmpDir, 'deftai_2026-02-01_00-00-00');
+    fs.mkdirSync(older);
+    fs.mkdirSync(newer);
+    const real = path.join(older, 'deftai__api.tar.gz');
+    fs.writeFileSync(real, 'tar-bytes');
+    fs.symlinkSync(path.relative(newer, real), path.join(newer, 'deftai__api.tar.gz'));
+
+    const resolved = resolveSnapshot(tmpDir, newer, 'deftai__api.tar.gz');
+    expect(resolved.symlinked).toBe(true);
+    expect(resolved.resolvedPath).toBe(fs.realpathSync(real));
+    expect(resolved.owner).toBe('deftai');
+    expect(resolved.repo).toBe('api');
+
+    const outside = path.join(os.tmpdir(), `git-unas-escape-${process.pid}`);
+    fs.writeFileSync(outside, 'nope');
+    fs.symlinkSync(outside, path.join(newer, 'deftai__other.tar.gz'));
+    expect(() => resolveSnapshot(tmpDir, newer, 'deftai__other.tar.gz')).toThrow(/outside/);
+    fs.unlinkSync(outside);
+  });
+});
+
+describe('maskedConfig', () => {
+  it('masks archive, restore, entry, and per-target tokens', async () => {
+    const { maskedConfig, loadArchiveConfig } = await imp();
+    const cfg = loadArchiveConfig();
+    cfg.githubToken = 'ghp_archive_token_value';
+    cfg.restoreToken = 'ghp_restore_token_value';
+    cfg.passphrase = 'a-long-passphrase';
+    cfg.restoreTargets = [
+      {
+        id: 't',
+        owner: 'deft-internal',
+        ownerType: 'org',
+        token: 'ghp_target_token_value',
+        enterprise: 'deftai',
+      },
+    ];
+    cfg.entries = [
+      {
+        id: 'e',
+        type: 'org',
+        owner: 'deftai',
+        includeRepos: ['*'],
+        excludeRepos: [],
+        frequency: null,
+        retentionDays: null,
+        enabled: true,
+        lastRun: null,
+        lastStatus: null,
+        lastMessage: null,
+        token: 'ghp_org_token_value',
+        enterprise: 'deftai',
+      },
+    ];
+    const masked = maskedConfig(cfg);
+    const text = JSON.stringify(masked);
+    expect(masked.githubToken).toBe('***');
+    expect(masked.restoreToken).toBe('***');
+    expect(masked.passphrase).toBe('***');
+    expect(masked.restoreTargets?.[0].token).toBe('***');
+    expect(masked.entries[0].token).toBe('***');
+    expect(text).not.toContain('ghp_archive_token_value');
+    expect(text).not.toContain('ghp_restore_token_value');
+    expect(text).not.toContain('ghp_target_token_value');
+    expect(text).not.toContain('ghp_org_token_value');
+    expect(text).not.toContain('a-long-passphrase');
   });
 });

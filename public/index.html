@@ -278,13 +278,16 @@ Automatically tars a source path on a cron schedule and rotates old backups.</p>
 <!-- GitHub Archive -->
 <div class="card"><h2>GitHub Archive</h2>
 <p style="font-size:12px;color:#9aa0a6;margin:0 0 10px 0">
-Mirror GitHub repos and orgs to the NAS automatically. Uses <code>git clone --mirror</code>.</p>
+Mirror GitHub repos and orgs to the NAS with <code>git clone --mirror</code>, and restore git data back to GitHub.
+A fine-grained token covers one resource owner — add a token on each org if you archive more than one.
+Restore copies commits, branches, and tags only. Issues, pull requests, releases, and settings are not included.</p>
 
 <div class="tab-bar">
   <button class="tab-btn active" onclick="archTab('settings',this)">Settings</button>
   <button class="tab-btn" onclick="archTab('entries',this)">Archive entries</button>
   <button class="tab-btn" onclick="archTab('add',this)">+ Add</button>
   <button class="tab-btn" onclick="archTab('history',this)">History</button>
+  <button class="tab-btn" onclick="archTab('restore',this)">Restore</button>
 </div>
 
 <!-- Settings tab -->
@@ -316,6 +319,12 @@ Mirror GitHub repos and orgs to the NAS automatically. Uses <code>git clone --mi
   </select></div>
   <div class="row" id="arch-pass-row" style="display:none"><label>Passphrase</label>
   <input type="password" id="arch-passphrase" placeholder="encryption passphrase"></div>
+  <div class="row"><label>Restore token</label>
+  <input type="password" id="arch-restore-token" placeholder="optional — Contents + Administration write" autocomplete="off"></div>
+  <p style="font-size:11px;color:#7a8190;margin:4px 0 8px 0">
+  Archive token: fine-grained Contents: read and Metadata: read on each org, or a classic <code>repo</code> scope.
+  <code>admin:org</code> is not required. Restore token: Contents: write and Administration: write on the target only.
+  Leave the restore token blank to use a per-target token. Tokens are stored on this device and never shown again.</p>
   <div class="row"><button onclick="archSaveSettings()">Save settings</button></div>
   <div class="msg" id="arch-settings-msg"></div>
 </div>
@@ -401,6 +410,15 @@ Mirror GitHub repos and orgs to the NAS automatically. Uses <code>git clone --mi
       </select>
       <button onclick="archLoadOrgRepos()" style="flex:none">Load repos</button>
     </div>
+    <div class="row"><label>Or type login</label>
+    <input type="text" id="add-org-manual" placeholder="org not in the list" autocomplete="off"></div>
+    <div class="row"><label>Enterprise label</label>
+    <input type="text" id="add-org-enterprise" placeholder="optional display group, e.g. deftai" autocomplete="off"></div>
+    <div class="row"><label>Org token</label>
+    <input type="password" id="add-org-token" placeholder="optional — one fine-grained token per org" autocomplete="off"></div>
+    <p style="font-size:11px;color:#7a8190;margin:0 0 6px 0">
+    The list is every org this token can see. Typing a login adds an org that is not listed.
+    The enterprise label only groups entries in the UI. A fine-grained token cannot span orgs, so set a token here when the global token's resource owner is a different org.</p>
     <div class="row"><label>Frequency</label>
     <select id="add-org-freq">
       <option value="">Default</option>
@@ -428,6 +446,73 @@ Mirror GitHub repos and orgs to the NAS automatically. Uses <code>git clone --mi
     </div>
     <div class="row"><button onclick="archAddOrg()">Add org entry</button></div>
     <div class="msg" id="add-org-msg"></div>
+  </div>
+</div>
+
+<!-- Restore tab -->
+<div class="tab-pane" id="arch-tab-restore">
+  <p style="font-size:12px;color:#e0c290;margin:0 0 8px 0">
+  Restore pushes git commits, branches, and tags only. Issues, pull requests, releases, wikis, and repository settings are not restored.
+  Pull-request refs under <code>refs/pull/*</code> are not pushed.</p>
+  <div class="row"><label>Snapshot repo</label>
+  <select id="restore-repo" onchange="restoreSelectRepo()"></select></div>
+  <div class="row"><label>Snapshot</label>
+  <select id="restore-snapshot"></select></div>
+  <div class="row"><label>Target org</label>
+  <select id="restore-target" onchange="restoreSelectTarget()"></select></div>
+  <div class="row"><label>Owner type</label>
+  <select id="restore-owner-type">
+    <option value="org">Organization</option>
+    <option value="user">User</option>
+  </select></div>
+  <div class="row"><label>Repo name</label>
+  <input type="text" id="restore-repo-name" placeholder="repo name"></div>
+  <div class="row"><label>If missing</label>
+  <select id="restore-create">
+    <option value="private" selected>Create private repo</option>
+    <option value="public">Create public repo</option>
+    <option value="no">Do not create</option>
+  </select></div>
+  <div class="row" id="restore-pass-row"><label>Passphrase</label>
+  <input type="password" id="restore-passphrase" placeholder="blank uses the saved archive passphrase" autocomplete="off"></div>
+  <div class="row"><label>Restore token</label>
+  <input type="password" id="restore-token" placeholder="blank uses the target or saved restore token" autocomplete="off"></div>
+  <div id="restore-force-box" style="border:1px solid #6a2a2a;background:#2a1515;border-radius:4px;padding:8px;margin:8px 0">
+    <label style="color:#e0a0a0;font-size:12px;display:flex;gap:8px;align-items:flex-start">
+      <input type="checkbox" id="restore-force" style="margin-top:2px">
+      <span><strong>Force / overwrite — destructive.</strong> Replaces branches and tags that already exist on the target. Does not delete refs that exist only on the target. Leave this off unless you mean to overwrite a non-empty repository.</span>
+    </label>
+  </div>
+  <div id="restore-archived-box" style="display:none;border:1px solid #6a5a2a;background:#2a2415;border-radius:4px;padding:8px;margin:8px 0">
+    <div style="font-size:12px;color:#e0c290;margin-bottom:6px" id="restore-archived-text">This repository is archived on GitHub.</div>
+    <button type="button" onclick="restoreConfirmUnarchive()" style="background:#6a5a2a;border-color:#8a7a3a">Unarchive and preview again</button>
+  </div>
+  <input type="checkbox" id="restore-unarchive" style="display:none">
+  <div class="row">
+    <button onclick="restorePreview()" style="background:#111621;border-color:#3a4255;color:#c6c9cc">Preview</button>
+    <button onclick="restoreExecute()" id="restore-go">Restore to GitHub</button>
+  </div>
+  <div class="progress-wrap" id="restore-progress-wrap">
+    <div class="progress-label"><span id="restore-progress-label">Restoring…</span><span id="restore-progress-phase"></span></div>
+    <div class="progress-bar-bg"><div class="progress-bar-fill" id="restore-progress-fill" style="width:0%"></div></div>
+  </div>
+  <pre id="restore-preview" style="display:none"></pre>
+  <div class="msg" id="restore-msg"></div>
+  <div style="margin-top:14px;border-top:1px solid #2a3140;padding-top:10px">
+    <div style="font-size:11px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px">Restore targets</div>
+    <p style="font-size:11px;color:#7a8190;margin:0 0 6px 0">
+    Add an org here to restore a repo into it — for example a deftai archive into deft-internal.
+    The original owner stays available as the default. Each target can have its own write token.</p>
+    <div class="row"><label>Owner</label>
+    <input type="text" id="restore-add-owner" placeholder="deft-internal" autocomplete="off"></div>
+    <div class="row"><label>Type</label>
+    <select id="restore-add-type"><option value="org">Organization</option><option value="user">User</option></select></div>
+    <div class="row"><label>Enterprise label</label>
+    <input type="text" id="restore-add-enterprise" placeholder="optional display group" autocomplete="off"></div>
+    <div class="row"><label>Token</label>
+    <input type="password" id="restore-add-token" placeholder="optional per-target write token" autocomplete="off"></div>
+    <div class="row"><button onclick="restoreAddTarget()" style="background:#111621;border-color:#3a4255;color:#c6c9cc">Add restore target</button></div>
+    <div id="restore-target-list" style="font-size:12px;color:#9aa0a6"></div>
   </div>
 </div>
 </div>
@@ -949,7 +1034,7 @@ async function runNow() {
 let _archConfig = {};
 
 function archTab(name, btn) {
-  document.querySelectorAll('#arch-tab-settings,#arch-tab-entries,#arch-tab-add,#arch-tab-history')
+  document.querySelectorAll('#arch-tab-settings,#arch-tab-entries,#arch-tab-add,#arch-tab-history,#arch-tab-restore')
     .forEach(p => p.classList.remove('active'));
   document.getElementById('arch-tab-' + name).classList.add('active');
   btn.closest('.tab-bar').querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -957,6 +1042,7 @@ function archTab(name, btn) {
   if (name === 'entries') loadArchStatus();
   if (name === 'add') archLoadOrgs();
   if (name === 'history') loadArchHistory();
+  if (name === 'restore') loadRestorePane();
 }
 function addTab(name, btn) {
   document.querySelectorAll('#add-tab-repo,#add-tab-org').forEach(p => p.classList.remove('active'));
@@ -965,6 +1051,9 @@ function addTab(name, btn) {
   btn.classList.add('active');
 }
 
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function freqLabel(f) {
   return {hourly:'Hourly',daily:'Daily',weekly:'Weekly',monthly:'Monthly'}[f] || f;
 }
@@ -984,6 +1073,8 @@ async function loadArchConfig() {
     document.getElementById('arch-encrypt').value = String(!!_archConfig.encrypt);
     document.getElementById('arch-passphrase').value = _archConfig.passphrase || '';
     document.getElementById('arch-pass-row').style.display = _archConfig.encrypt ? 'flex' : 'none';
+    const restoreTokenEl = document.getElementById('arch-restore-token');
+    if (restoreTokenEl) restoreTokenEl.value = _archConfig.restoreToken || '';
   } catch {}
 }
 
@@ -1011,6 +1102,7 @@ async function archSaveSettings() {
     retentionDays,
     encrypt: document.getElementById('arch-encrypt').value === 'true',
     passphrase: document.getElementById('arch-passphrase').value,
+    restoreToken: document.getElementById('arch-restore-token').value,
   });
   msg('arch-settings-msg', r.ok ? 'Settings saved.' : (r.data.error || 'Failed'), r.ok);
   if (r.ok) { _archConfig = r.data.config; }
@@ -1027,7 +1119,29 @@ async function loadArchStatus() {
       el.innerHTML = '<span style="color:#5a6172">No entries yet. Use the + Add tab.</span>';
       return;
     }
-    el.innerHTML = j.entries.map(e => {
+    const groups = new Map();
+    j.entries.forEach(e => {
+      const key = e.enterprise || '';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(e);
+    });
+    const groupNames = [...groups.keys()].sort((a, b) => {
+      if (a === '') return 1;
+      if (b === '') return -1;
+      return a.localeCompare(b);
+    });
+    el.innerHTML = groupNames.map(name => {
+      const heading = name
+        ? `<div style="font-size:11px;color:#bd93f9;margin:8px 0 2px 0">${escHtml(name)}</div>`
+        : '';
+      return heading + groups.get(name).map(entryRow).join('');
+    }).join('');
+  } catch (e) {
+    document.getElementById('arch-entries').innerHTML = '<span style="color:#e0a0a0">Failed to load entries.</span>';
+  }
+}
+
+function entryRow(e) {
       const label = e.type === 'repo'
         ? `${e.owner}/${e.repo}`
         : `${e.owner} (org, ${e.includeRepos.includes('*') ? 'all repos' : e.includeRepos.length + ' repos'})`;
@@ -1038,8 +1152,8 @@ async function loadArchStatus() {
       return `<div class="entry-row">
         <span class="entry-type ${e.type}">${e.type}</span>
         <div>
-          <div class="entry-name">${label}</div>
-          <div class="entry-freq">${freq} · retain: ${ret} · next: ${nextRun}</div>
+          <div class="entry-name">${escHtml(label)}</div>
+          <div class="entry-freq">${freq} · retain: ${ret} · next: ${escHtml(nextRun)}${e.token ? ' · own token' : ''}</div>
           ${lastMsg}
         </div>
         <span>${statusPill(e)}</span>
@@ -1047,10 +1161,6 @@ async function loadArchStatus() {
         <button onclick="archRunEntry('${e.id}')" style="font-size:11px;padding:3px 8px;background:#2a4a2a;border-color:#3a6a3a">Run</button>
         <button onclick="archRemoveEntry('${e.id}')" class="danger" style="font-size:11px;padding:3px 8px">✕</button>
       </div>`;
-    }).join('');
-  } catch (e) {
-    document.getElementById('arch-entries').innerHTML = '<span style="color:#e0a0a0">Failed to load entries.</span>';
-  }
 }
 
 async function archToggleEntry(id, enabled) {
@@ -1147,7 +1257,8 @@ async function archAddRepo() {
 
 async function archLoadOrgs() {
   const sel = document.getElementById('add-org-select');
-  if (sel.options.length > 1) return; // already loaded
+  const keep = sel.value;
+  sel.innerHTML = '<option value="">— select —</option>';
   try {
     const r = await fetch('api/archive/orgs');
     if (!r.ok) return;
@@ -1158,17 +1269,24 @@ async function archLoadOrgs() {
       opt.textContent = o.login;
       sel.appendChild(opt);
     });
+    if (keep) sel.value = keep;
   } catch {}
 }
 
 async function archLoadOrgRepos() {
-  const org = document.getElementById('add-org-select').value;
+  const typed = document.getElementById('add-org-manual').value.trim();
+  const org = typed || document.getElementById('add-org-select').value;
   if (!org) return;
   const listEl = document.getElementById('org-repo-list');
   listEl.innerHTML = '<span style="color:#9aa0a6">Loading…</span>';
   try {
-    const r = await fetch(`api/archive/repos?org=${encodeURIComponent(org)}`);
-    const j = await r.json();
+    const token = document.getElementById('add-org-token').value;
+    const r = await post('api/archive/repos/query', { org, token: token || undefined });
+    if (!r.ok) {
+      listEl.innerHTML = '<span style="color:#e0a0a0">' + escHtml(r.data.error || 'Failed to load repos') + '</span>';
+      return;
+    }
+    const j = r.data;
     if (!j.repos.length) { listEl.innerHTML = '<span style="color:#5a6172">No repos found.</span>'; return; }
     listEl.innerHTML = j.repos
       .filter(r => !r.archived)
@@ -1184,19 +1302,25 @@ function orgCheckAll(v) {
 }
 
 async function archAddOrg() {
-  const owner = document.getElementById('add-org-select').value;
-  if (!owner) { msg('add-org-msg', 'Select an org first', false); return; }
+  const typed = document.getElementById('add-org-manual').value.trim();
+  const owner = typed || document.getElementById('add-org-select').value;
+  if (!owner) { msg('add-org-msg', 'Select an org or type its login', false); return; }
   const frequency = document.getElementById('add-org-freq').value || null;
   const retVal = document.getElementById('add-org-retention').value;
   const retentionDays = retVal ? parseInt(retVal, 10) : null;
+  const enterprise = document.getElementById('add-org-enterprise').value.trim() || null;
+  const token = document.getElementById('add-org-token').value;
   const checked = Array.from(document.querySelectorAll('#org-repo-list input[type=checkbox]:checked'))
     .map(c => c.value);
   const all = document.querySelectorAll('#org-repo-list input[type=checkbox]').length;
-  const includeRepos = checked.length === all ? ['*'] : checked;
+  const includeRepos = !all || checked.length === all ? ['*'] : checked;
   const r = await post('api/archive/entries', {
-    type: 'org', owner, includeRepos, excludeRepos: [], frequency, retentionDays,
+    type: 'org', owner, includeRepos, excludeRepos: [], frequency, retentionDays, enterprise, token: token || undefined,
   });
   msg('add-org-msg', r.ok ? `Added org ${owner} (${includeRepos.includes('*') ? 'all' : includeRepos.length} repos)` : (r.data.error || 'Failed'), r.ok);
+  if (r.ok) {
+    document.getElementById('add-org-token').value = '';
+  }
 }
 
 function fmtDuration(ms) {
@@ -1225,9 +1349,10 @@ async function loadArchHistory() {
         ? `<span style="color:#a0e0a0">${r.succeeded}</span>/<span style="color:#e0a0a0">${r.total}</span>`
         : `${r.succeeded}`;
       const errTitle = r.errorRepos.length ? ` title="Errors: ${r.errorRepos.join(', ')}"` : '';
+      const kind = r.kind === 'restore' ? '<span class="pill amber" style="margin-right:4px">restore</span>' : '';
       return `<tr>
         <td style="white-space:nowrap;color:#9aa0a6">${date}</td>
-        <td>${r.label}</td>
+        <td>${kind}${escHtml(r.label)}</td>
         <td${errTitle}>${repoCount}${skipNote}${r.errors ? ' <span style="color:#e0a0a0;font-size:11px">(' + r.errors + ' err)</span>' : ''}</td>
         <td style="color:#9aa0a6;white-space:nowrap">${fmtDuration(r.durationMs)}</td>
         <td><span class="pill ${statusPillClass}">${r.status}</span></td>
@@ -1239,7 +1364,255 @@ async function loadArchHistory() {
   }
 }
 
-// (moved to appInit)
+// ---- GitHub restore ----
+let _restoreRuns = [];
+let _restoreTargets = [];
+let _restoreRepoKey = '';
+
+function restoreRepoKey(owner, repo) { return owner + '/' + repo; }
+
+async function loadRestorePane() {
+  await Promise.all([loadRestoreSnapshots(), loadRestoreTargets()]);
+}
+
+async function loadRestoreSnapshots() {
+  const sel = document.getElementById('restore-repo');
+  try {
+    const r = await fetch('api/archive/snapshots');
+    const j = await r.json();
+    if (!r.ok) { msg('restore-msg', j.error || 'Could not list snapshots', false); return; }
+    _restoreRuns = j.runs || [];
+    const byRepo = new Map();
+    _restoreRuns.forEach(run => {
+      (run.repos || []).forEach(repo => {
+        if (repo.broken) return;
+        const key = restoreRepoKey(repo.owner, repo.repo);
+        if (!byRepo.has(key)) byRepo.set(key, []);
+        byRepo.get(key).push({ ...repo, runName: run.runName, archivedAt: run.archivedAt });
+      });
+    });
+    const keys = [...byRepo.keys()].sort();
+    sel.innerHTML = keys.length
+      ? keys.map(k => `<option value="${escHtml(k)}">${escHtml(k)}</option>`).join('')
+      : '<option value="">No snapshots</option>';
+    _restoreByRepo = byRepo;
+    if (keys.length) restoreSelectRepo();
+  } catch {
+    msg('restore-msg', 'Could not list snapshots', false);
+  }
+}
+
+let _restoreByRepo = new Map();
+
+function restoreSelectRepo() {
+  const key = document.getElementById('restore-repo').value;
+  _restoreRepoKey = key;
+  const snaps = (_restoreByRepo.get(key) || []).slice().sort((a, b) => (b.runName || '').localeCompare(a.runName || ''));
+  const sel = document.getElementById('restore-snapshot');
+  sel.innerHTML = snaps.map((s, i) => {
+    const flags = [s.encrypted ? 'encrypted' : 'plain', s.symlinked ? 'symlink' : 'full'].join(', ');
+    const label = `${s.runName} (${flags})`;
+    return `<option value="${i}"${i === 0 ? ' selected' : ''}>${escHtml(label)}</option>`;
+  }).join('');
+  sel._snaps = snaps;
+  const [owner, repo] = key.split('/');
+  document.getElementById('restore-repo-name').value = repo || '';
+  fillRestoreTargets(owner || '');
+}
+
+function fillRestoreTargets(sourceOwner) {
+  const sel = document.getElementById('restore-target');
+  const byOwner = new Map();
+  if (sourceOwner) {
+    byOwner.set(sourceOwner, { owner: sourceOwner, ownerType: 'org', enterprise: null, source: 'snapshot', hasToken: false });
+  }
+  _restoreTargets.forEach(t => byOwner.set(t.owner, t));
+  const groups = new Map();
+  byOwner.forEach(t => {
+    const g = t.enterprise || (t.source === 'snapshot' ? 'This snapshot' : 'Restore targets');
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(t);
+  });
+  let html = '';
+  groups.forEach((items, name) => {
+    html += `<optgroup label="${escHtml(name)}">`;
+    items.forEach(t => {
+      const note = t.source === 'org-entry' ? ' (archive entry)' : t.source === 'snapshot' ? ' (source)' : '';
+      html += `<option value="${escHtml(t.owner)}" data-type="${t.ownerType || 'org'}">${escHtml(t.owner)}${note}</option>`;
+    });
+    html += '</optgroup>';
+  });
+  sel.innerHTML = html || '<option value="">No targets</option>';
+  if (sourceOwner) sel.value = sourceOwner;
+  restoreSelectTarget();
+}
+
+function restoreSelectTarget() {
+  const sel = document.getElementById('restore-target');
+  const opt = sel.selectedOptions && sel.selectedOptions[0];
+  const type = opt ? (opt.getAttribute('data-type') || 'org') : 'org';
+  document.getElementById('restore-owner-type').value = type === 'user' ? 'user' : 'org';
+}
+
+function selectedSnapshot() {
+  const sel = document.getElementById('restore-snapshot');
+  const snaps = sel._snaps || [];
+  return snaps[Number(sel.value)] || null;
+}
+
+function restoreBody() {
+  const snap = selectedSnapshot();
+  if (!snap) return null;
+  return {
+    runDir: snap.runDir,
+    filename: snap.filename,
+    targetOwner: document.getElementById('restore-target').value,
+    targetRepo: document.getElementById('restore-repo-name').value.trim(),
+    ownerType: document.getElementById('restore-owner-type').value,
+    createIfMissing: document.getElementById('restore-create').value !== 'no',
+    private: document.getElementById('restore-create').value !== 'public',
+    force: document.getElementById('restore-force').checked,
+    unarchive: document.getElementById('restore-unarchive').checked,
+    passphrase: document.getElementById('restore-passphrase').value,
+    token: document.getElementById('restore-token').value,
+  };
+}
+
+function renderRestorePreview(data) {
+  const pre = document.getElementById('restore-preview');
+  const refs = (data.refs || []).join('\n') || '(no branches or tags)';
+  const lines = [
+    data.gitDataOnly ? 'Git data only — issues, pull requests, releases, and settings are not restored.' : '',
+    `Target: ${data.target.owner}/${data.target.repo} (${data.target.ownerType})`,
+    `Token: ${data.tokenSource}`,
+    `Refspecs: ${(data.refspecs || []).join(' ')}`,
+    data.wouldDeleteRefs ? 'Would delete target refs.' : 'Does not delete refs that exist only on the target.',
+    `Default branch: ${data.defaultBranch || '(none)'}`,
+    data.blocked ? `Blocked (${data.blockCode}): ${data.blockReason}` : 'Ready to push.',
+    '',
+    refs,
+  ].filter(Boolean);
+  pre.style.display = 'block';
+  pre.textContent = lines.join('\n');
+  const archived = data.blockCode === 'ARCHIVED' || (data.inspection && data.inspection.archived && !data.unarchived);
+  document.getElementById('restore-archived-box').style.display = archived ? 'block' : 'none';
+  if (data.blockReason) document.getElementById('restore-archived-text').textContent = data.blockReason;
+}
+
+async function restorePreview() {
+  const body = restoreBody();
+  if (!body || !body.targetOwner || !body.targetRepo) { msg('restore-msg', 'Choose a snapshot and a target', false); return; }
+  msg('restore-msg', 'Previewing…', true);
+  const r = await post('api/archive/restore/preview', body);
+  if (!r.ok && !r.data.refs) {
+    msg('restore-msg', r.data.error || 'Preview failed', false);
+    if (r.data.code === 'ARCHIVED') {
+      document.getElementById('restore-archived-box').style.display = 'block';
+      document.getElementById('restore-archived-text').textContent = r.data.error;
+    }
+    return;
+  }
+  renderRestorePreview(r.data);
+  msg('restore-msg', r.data.blocked ? (r.data.blockReason || 'Blocked') : `Preview: ${r.data.refs.length} refs`, !r.data.blocked);
+}
+
+function restoreConfirmUnarchive() {
+  document.getElementById('restore-unarchive').checked = true;
+  restorePreview();
+}
+
+let _restorePoll = null;
+function startRestorePolling() {
+  const wrap = document.getElementById('restore-progress-wrap');
+  wrap.classList.add('on');
+  if (_restorePoll) clearInterval(_restorePoll);
+  _restorePoll = setInterval(async () => {
+    try {
+      const r = await fetch('api/archive/progress');
+      const p = await r.json();
+      if (!p || p.kind !== 'restore') return;
+      document.getElementById('restore-progress-label').textContent = p.label || 'Restoring…';
+      document.getElementById('restore-progress-phase').textContent = p.phase || '';
+      const pc = p.done ? 100 : Math.min(90, (p.current || 0) * 50);
+      document.getElementById('restore-progress-fill').style.width = pc + '%';
+      if (p.done) {
+        clearInterval(_restorePoll);
+        wrap.classList.remove('on');
+        loadArchHistory();
+      }
+    } catch { clearInterval(_restorePoll); }
+  }, 1500);
+}
+
+async function restoreExecute() {
+  const body = restoreBody();
+  if (!body || !body.targetOwner || !body.targetRepo) { msg('restore-msg', 'Choose a snapshot and a target', false); return; }
+  if (body.force && !confirm('Force/overwrite replaces branches and tags on the target. It does not delete other refs. Continue?')) return;
+  const btn = document.getElementById('restore-go');
+  btn.disabled = true;
+  startRestorePolling();
+  const r = await post('api/archive/restore', body);
+  btn.disabled = false;
+  if (!r.ok) {
+    document.getElementById('restore-progress-wrap').classList.remove('on');
+    msg('restore-msg', r.data.error || 'Restore failed', false);
+    if (r.data.code === 'ARCHIVED') {
+      document.getElementById('restore-archived-box').style.display = 'block';
+      document.getElementById('restore-archived-text').textContent = r.data.error;
+    }
+    return;
+  }
+  renderRestorePreview(r.data);
+  const warn = (r.data.warnings || []).join(' ');
+  msg('restore-msg', warn ? `Restored with a warning: ${warn}` : `Restored ${body.targetOwner}/${body.targetRepo}`, !warn);
+}
+
+async function loadRestoreTargets() {
+  try {
+    const r = await fetch('api/archive/restore-targets');
+    const j = await r.json();
+    _restoreTargets = j.targets || [];
+    const list = document.getElementById('restore-target-list');
+    if (!_restoreTargets.length) {
+      list.innerHTML = '<div style="color:#5a6172">No extra targets. The snapshot owner is still available.</div>';
+    } else {
+      list.innerHTML = _restoreTargets.map(t => {
+        const group = t.enterprise ? ` · ${escHtml(t.enterprise)}` : '';
+        const tok = t.hasToken ? ' · own token' : '';
+        return `<div style="padding:3px 0">${escHtml(t.owner)} <span style="color:#7a8190">(${t.ownerType}, ${t.source}${group}${tok})</span>
+          ${t.source === 'restore-target' ? `<button onclick="restoreDeleteTarget('${t.id}')" class="danger" style="font-size:11px;padding:2px 6px">✕</button>` : ''}</div>`;
+      }).join('');
+    }
+    const repoSel = document.getElementById('restore-repo');
+    if (repoSel && repoSel.value) {
+      const owner = repoSel.value.split('/')[0];
+      fillRestoreTargets(owner);
+    }
+  } catch {}
+}
+
+async function restoreAddTarget() {
+  const owner = document.getElementById('restore-add-owner').value.trim();
+  if (!owner) { msg('restore-msg', 'Enter a target owner', false); return; }
+  const r = await post('api/archive/restore-targets', {
+    owner,
+    ownerType: document.getElementById('restore-add-type').value,
+    enterprise: document.getElementById('restore-add-enterprise').value.trim() || null,
+    token: document.getElementById('restore-add-token').value,
+  });
+  msg('restore-msg', r.ok ? `Added restore target ${owner}` : (r.data.error || 'Failed'), r.ok);
+  if (r.ok) {
+    document.getElementById('restore-add-token').value = '';
+    document.getElementById('restore-add-owner').value = '';
+    loadRestoreTargets();
+  }
+}
+
+async function restoreDeleteTarget(id) {
+  const r = await fetch('api/archive/restore-targets/' + encodeURIComponent(id), { method: 'DELETE' });
+  if (r.ok) loadRestoreTargets();
+  else msg('restore-msg', 'Could not remove target', false);
+}
 
 // ---- File browser ----
 let _browseTarget = null;
