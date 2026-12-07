@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { decryptFile } from '../encryptService';
@@ -57,6 +58,21 @@ export async function extractMetadataArchive(
   await run('tar', ['-xf', tarPath, '-C', extractDir], secrets);
 }
 
+/** Extract one metadata archive in a temp directory and return its manifest. */
+export async function readMetadataManifest(
+  metaPath: string,
+  passphrase: string | undefined,
+  secrets: Array<string | null | undefined>,
+): Promise<MetadataManifest | null> {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-meta-read-'));
+  try {
+    await extractMetadataArchive(metaPath, work, passphrase, secrets);
+    return readManifest(work);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
 export function readManifest(metaDir: string): MetadataManifest | null {
   const candidates = [
     path.join(metaDir, 'manifest.json'),
@@ -67,10 +83,4 @@ export function readManifest(metaDir: string): MetadataManifest | null {
     return JSON.parse(fs.readFileSync(file, 'utf8')) as MetadataManifest;
   }
   return null;
-}
-
-export function metadataTree(metaDir: string): string {
-  const nested = path.join(metaDir, 'tree');
-  if (fs.existsSync(path.join(nested, 'manifest.json'))) return nested;
-  return metaDir;
 }

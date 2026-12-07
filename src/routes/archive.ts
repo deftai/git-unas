@@ -1,6 +1,3 @@
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
 import { Router, Request, Response } from 'express';
 import {
   loadArchiveConfig,
@@ -37,7 +34,7 @@ import {
 } from '../services/restoreService';
 import { redactSecrets } from '../services/redact';
 import { METADATA_CATEGORIES } from '../services/metadata/types';
-import { extractMetadataArchive, metadataSibling, readManifest } from '../services/metadata/files';
+import { metadataSibling, readMetadataManifest } from '../services/metadata/files';
 
 export const archiveRouter = Router();
 
@@ -520,7 +517,6 @@ function sendRestoreError(res: Response, err: unknown): void {
 archiveRouter.post('/restore/metadata', async (req: Request, res: Response) => {
   const config = loadArchiveConfig();
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-meta-read-'));
   try {
     const runDir = typeof body['runDir'] === 'string' ? body['runDir'] : '';
     const filename = typeof body['filename'] === 'string' ? body['filename'] : '';
@@ -532,21 +528,20 @@ archiveRouter.post('/restore/metadata', async (req: Request, res: Response) => {
     }
     const typed = typeof body['passphrase'] === 'string' ? body['passphrase'] : '';
     const passphrase = typed && typed !== '***' ? typed : config.passphrase;
-    await extractMetadataArchive(metaPath, work, passphrase, knownSecrets(config, passphrase));
-    const manifest = readManifest(work);
+    const manifest = await readMetadataManifest(
+      metaPath,
+      passphrase,
+      knownSecrets(config, passphrase),
+    );
     res.json({ available: !!manifest, manifest });
   } catch (err) {
-    res
-      .status(400)
-      .json({
-        error: publicError(
-          err,
-          config,
-          typeof body['passphrase'] === 'string' ? body['passphrase'] : undefined,
-        ),
-      });
-  } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    res.status(400).json({
+      error: publicError(
+        err,
+        config,
+        typeof body['passphrase'] === 'string' ? body['passphrase'] : undefined,
+      ),
+    });
   }
 });
 
