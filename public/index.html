@@ -1283,19 +1283,30 @@ async function archLoadOrgRepos() {
     const token = document.getElementById('add-org-token').value;
     const r = await post('api/archive/repos/query', { org, token: token || undefined });
     if (!r.ok) {
+      _orgReposLoaded = true;
       listEl.innerHTML = '<span style="color:#e0a0a0">' + escHtml(r.data.error || 'Failed to load repos') + '</span>';
       return;
     }
     const j = r.data;
-    if (!j.repos.length) { listEl.innerHTML = '<span style="color:#5a6172">No repos found.</span>'; return; }
+    if (!j.repos.length) {
+      _orgReposLoaded = true;
+      listEl.innerHTML = '<span style="color:#5a6172">No repos found.</span>';
+      return;
+    }
+    _orgReposLoaded = true;
     listEl.innerHTML = j.repos
       .filter(r => !r.archived)
       .map(r => `<div class="repo-check-row">
         <input type="checkbox" id="orc-${r.name}" value="${r.name}" checked>
         <label for="orc-${r.name}">${r.name}${r.private ? ' 🔒' : ''}</label>
       </div>`).join('');
-  } catch { listEl.innerHTML = '<span style="color:#e0a0a0">Failed to load repos.</span>'; }
+  } catch {
+    _orgReposLoaded = true;
+    listEl.innerHTML = '<span style="color:#e0a0a0">Failed to load repos.</span>';
+  }
 }
+
+let _orgReposLoaded = false;
 
 function orgCheckAll(v) {
   document.querySelectorAll('#org-repo-list input[type=checkbox]').forEach(c => c.checked = v);
@@ -1313,7 +1324,17 @@ async function archAddOrg() {
   const checked = Array.from(document.querySelectorAll('#org-repo-list input[type=checkbox]:checked'))
     .map(c => c.value);
   const all = document.querySelectorAll('#org-repo-list input[type=checkbox]').length;
-  const includeRepos = !all || checked.length === all ? ['*'] : checked;
+  let includeRepos;
+  if (!_orgReposLoaded) {
+    includeRepos = ['*'];
+  } else if (all > 0 && checked.length === all) {
+    includeRepos = ['*'];
+  } else if (checked.length === 0) {
+    msg('add-org-msg', 'Select at least one repo. An empty checklist does not archive every repo.', false);
+    return;
+  } else {
+    includeRepos = checked;
+  }
   const r = await post('api/archive/entries', {
     type: 'org', owner, includeRepos, excludeRepos: [], frequency, retentionDays, enterprise, token: token || undefined,
   });

@@ -323,6 +323,42 @@ describe('executeRestore', () => {
 });
 
 describe('previewRestore', () => {
+  it('does not wait on the archive lock', async () => {
+    const { restore, runDir, archive } = await setup();
+    expect(archive.tryBeginOperation('archive')).toBe(true);
+    const result = await restore.previewRestore(baseInput(runDir));
+    expect(result.dryRun).toBe(true);
+    expect(result.refs).toContain('refs/heads/main');
+    archive.endOperation();
+  });
+
+  it('reports a pushed restore when history cannot be saved', async () => {
+    const { restore, runDir } = await setup();
+    fs.mkdirSync(process.env.ARCHIVE_RUNS_PATH!);
+    const result = await restore.executeRestore(baseInput(runDir));
+    expect(result.dryRun).toBe(false);
+    expect(result.warnings.join(' ')).toMatch(/run history/);
+    expect(pushCalls()).toHaveLength(1);
+  });
+
+  it('reports an unexpected failure to read HEAD instead of calling it detached', async () => {
+    const { restore, runDir } = await setup();
+    activeSpawn.mockImplementation((cmd: string, args: readonly string[]) => {
+      const list = [...args];
+      if (cmd === 'tar') {
+        fs.mkdirSync(path.join(list[list.indexOf('-C') + 1], 'api.git'), { recursive: true });
+        return fakeProc(0);
+      }
+      if (list.includes('for-each-ref')) return fakeProc(0, 'refs/heads/main\n');
+      if (list.includes('symbolic-ref')) return fakeProc(128, 'fatal: not a git repository');
+      return fakeProc(0);
+    });
+    const result = await restore.previewRestore(baseInput(runDir));
+    expect(result.defaultBranch).toBeNull();
+    expect(result.warnings.join(' ')).toMatch(/Could not read the snapshot HEAD/);
+    expect(result.warnings.join(' ')).not.toMatch(/detached/);
+  });
+
   it('lists refs and does not push', async () => {
     const { gh, restore, runDir } = await setup();
     const result = await restore.previewRestore(baseInput(runDir));

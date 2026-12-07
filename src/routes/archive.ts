@@ -149,8 +149,8 @@ archiveRouter.post('/config/validate-token', async (req: Request, res: Response)
     const login = await validateToken(resolved);
     res.json({ valid: true, login });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(400).json({ valid: false, error: message });
+    const config = loadArchiveConfig();
+    res.status(400).json({ valid: false, error: publicError(err, config, resolved) });
   }
 });
 

@@ -869,10 +869,19 @@ export interface SnapshotRun {
   repos: SnapshotFile[];
 }
 
-function isInsideDir(parent: string, child: string): boolean {
-  const base = path.resolve(parent);
-  const target = path.resolve(child);
-  return target === base || target.startsWith(base + path.sep);
+/**
+ * Resolve `candidate` and return it only when it stays inside `root`.
+ * Rejecting a `path.relative` result that starts with `..` or is absolute
+ * keeps a request path from leaving the archive directory.
+ */
+function confineToDir(root: string, candidate: string): string {
+  const base = path.resolve(root);
+  const target = path.resolve(candidate);
+  const rel = path.relative(base, target);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('path escapes outside the archive base directory');
+  }
+  return target;
 }
 
 export function runDirSortKey(name: string): number {
@@ -908,12 +917,22 @@ function describeSnapshotFile(
     mtime: '',
     broken: false,
   };
+  let safeLink: string;
   try {
-    const lst = fs.lstatSync(linkPath);
+    safeLink = confineToDir(baseDir, linkPath);
+  } catch {
+    return { ...base, broken: true };
+  }
+  base.linkPath = safeLink;
+  base.resolvedPath = safeLink;
+  try {
+    const lst = fs.lstatSync(safeLink);
     base.symlinked = lst.isSymbolicLink();
-    const resolved = fs.realpathSync(linkPath);
-    const realBase = fs.realpathSync(baseDir);
-    if (!isInsideDir(realBase, resolved)) {
+    const resolvedRaw = fs.realpathSync(safeLink);
+    let resolved: string;
+    try {
+      resolved = confineToDir(baseDir, resolvedRaw);
+    } catch {
       return { ...base, broken: true };
     }
     const st = fs.statSync(resolved);
@@ -983,10 +1002,13 @@ export function resolveSnapshot(
     throw new Error('Invalid snapshot filename');
   }
   const base = path.resolve(baseDir);
-  const runDir = path.isAbsolute(runDirInput)
-    ? path.resolve(runDirInput)
-    : path.resolve(base, runDirInput);
-  if (!isInsideDir(base, runDir)) {
+  let runDir: string;
+  try {
+    runDir = confineToDir(
+      base,
+      path.isAbsolute(runDirInput) ? runDirInput : path.resolve(base, runDirInput),
+    );
+  } catch {
     throw new Error('Run directory is outside the archive base directory');
   }
   const described = describeSnapshotFile(base, runDir, path.basename(runDir), filename);

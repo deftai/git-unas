@@ -18,6 +18,7 @@ import {
   markProgressDone,
   patchProgress,
   resolveRestoreToken,
+  type ArchiveProgress,
   resolveSnapshot,
   startProgress,
   tryBeginOperation,
@@ -281,9 +282,13 @@ async function materialize(
 ): Promise<string> {
   let tarPath = resolvedPath;
   if (encrypted) {
+    // Decrypt a copy under the temp dir so the passphrase routine never
+    // receives the caller-supplied archive path.
+    const sealed = path.join(workDir, 'sealed.unas');
+    fs.copyFileSync(resolvedPath, sealed);
     tarPath = path.join(workDir, 'archive.tar.gz');
     try {
-      await decryptFile({ source: resolvedPath, destination: tarPath, passphrase });
+      await decryptFile({ source: sealed, destination: tarPath, passphrase });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       throw new RestoreBlockedError(
@@ -308,7 +313,7 @@ async function materialize(
 async function readRefs(
   gitDir: string,
   secrets: Array<string | null | undefined>,
-): Promise<{ refs: string[]; head: string | null }> {
+): Promise<{ refs: string[]; head: string | null; headNote: string | null }> {
   const listed = await runCommand(
     'git',
     ['-C', gitDir, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/tags'],
@@ -319,15 +324,23 @@ async function readRefs(
     .map((line) => line.trim())
     .filter((line) => line.startsWith('refs/heads/') || line.startsWith('refs/tags/'));
   let head: string | null = null;
+  let headNote: string | null = null;
   try {
     const symbolic = (
       await runCommand('git', ['-C', gitDir, 'symbolic-ref', '--short', 'HEAD'], secrets)
     ).trim();
+    // Git forbids `..` and a leading `-` in a branch name. Anything else from
+    // symbolic-ref --short is a real branch, including names with slashes.
     if (symbolic && !symbolic.includes('..') && !symbolic.startsWith('-')) head = symbolic;
-  } catch {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const detached = /not a symbolic ref/i.test(message);
     head = null;
+    if (!detached) {
+      headNote = `Could not read the snapshot HEAD, so the default branch will be left unchanged: ${message}`;
+    }
   }
-  return { refs, head };
+  return { refs, head, headNote };
 }
 
 function emptyResult(
@@ -396,7 +409,9 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
 
   const secrets = secretsOf(config, resolvedToken.token, passphrase);
 
-  if (!tryBeginOperation('restore')) {
+  // Preview only reads a snapshot and asks GitHub what it would do. It does not
+  // take the archive lock or overwrite the live progress row.
+  if (!dryRun && !tryBeginOperation('restore')) {
     throw new RestoreBlockedError('BUSY', 'An archive or restore is already running');
   }
 
@@ -404,8 +419,13 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
   const label = `restore ${snapshot.owner}/${snapshot.repo} → ${targetOwner}/${targetRepo}`;
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
-  startProgress('restore', label, 1, 'restore');
-  patchProgress({ phase: 'inspect', currentRepo: snapshot.filename });
+  const note = (patch: Partial<ArchiveProgress>) => {
+    if (!dryRun) patchProgress(patch);
+  };
+  if (!dryRun) {
+    startProgress('restore', label, 1, 'restore');
+    note({ phase: 'inspect', currentRepo: snapshot.filename });
+  }
 
   try {
     let inspection: RestoreTargetInspection;
@@ -438,7 +458,7 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     }
 
     workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-restore-'));
-    patchProgress({ phase: snapshot.encrypted ? 'decrypt' : 'extract' });
+    note({ phase: snapshot.encrypted ? 'decrypt' : 'extract' });
     const gitDir = await materialize(
       snapshot.resolvedPath,
       snapshot.encrypted,
@@ -446,8 +466,9 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       workDir,
       secrets,
     );
-    patchProgress({ phase: 'refs' });
-    const { refs, head } = await readRefs(gitDir, secrets);
+    note({ phase: 'refs' });
+    const { refs, head, headNote } = await readRefs(gitDir, secrets);
+    const warnings: string[] = headNote ? [headNote] : [];
 
     const base: RestoreResult = emptyResult({
       dryRun,
@@ -469,22 +490,21 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       blockCode: block?.code ?? null,
       blockReason: block?.message ?? null,
       inspection: viewInspection(inspection),
-      warnings: [],
+      warnings,
       created: false,
       unarchived: false,
     });
 
     if (dryRun) {
-      patchProgress({ phase: block ? 'blocked' : 'done', current: 1 });
-      return base;
+      note({ phase: block ? 'blocked' : 'done', current: 1 });
+      return { ...base, warnings };
     }
 
     let created = false;
     let unarchived = false;
-    const warnings: string[] = [];
 
     if (inspection.archived && unarchive) {
-      patchProgress({ phase: 'unarchive' });
+      note({ phase: 'unarchive' });
       try {
         await setRepoArchived(resolvedToken.token, targetOwner, targetRepo, false);
         unarchived = true;
@@ -498,7 +518,7 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     }
 
     if (!inspection.exists) {
-      patchProgress({ phase: 'create' });
+      note({ phase: 'create' });
       try {
         await createRepo(resolvedToken.token, {
           owner: targetOwner,
@@ -516,7 +536,7 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       }
     }
 
-    patchProgress({ phase: 'push', currentRepo: `${refs.length} refs` });
+    note({ phase: 'push', currentRepo: `${refs.length} refs` });
     const pushArgs = ['-C', gitDir, 'push'];
     if (force) pushArgs.push('--force');
     // `--` keeps refspecs from being parsed as flags. No --mirror and no --prune:
@@ -529,40 +549,23 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     await runCommand('git', pushArgs, secrets);
 
     if (head) {
-      patchProgress({ phase: 'default-branch', currentRepo: head });
+      note({ phase: 'default-branch', currentRepo: head });
       try {
         await setDefaultBranch(resolvedToken.token, targetOwner, targetRepo, head);
       } catch (err) {
         const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
         warnings.push(`Pushed refs, but could not set the default branch to ${head}: ${message}`);
       }
-    } else {
+    } else if (
+      !warnings.some((warning) => warning.startsWith('Could not read the snapshot HEAD'))
+    ) {
       warnings.push(
         'Pushed refs, but the snapshot HEAD is detached so the default branch was left unchanged.',
       );
     }
 
-    const result: RestoreResult = { ...base, warnings, created, unarchived };
-    appendRunRecord({
-      entryId: 'restore',
-      label,
-      runDir: snapshot.linkPath,
-      startedAt,
-      completedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedMs,
-      total: 1,
-      succeeded: 1,
-      skipped: 0,
-      errors: warnings.length ? 1 : 0,
-      errorRepos: warnings,
-      status: warnings.length ? 'partial' : 'ok',
-      kind: 'restore',
-    });
-    patchProgress({ phase: 'done', current: 1 });
-    return result;
-  } catch (err) {
-    const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
-    if (!dryRun) {
+    let historyWarning: string | null = null;
+    try {
       appendRunRecord({
         entryId: 'restore',
         label,
@@ -571,14 +574,43 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
         completedAt: new Date().toISOString(),
         durationMs: Date.now() - startedMs,
         total: 1,
-        succeeded: 0,
+        succeeded: 1,
         skipped: 0,
-        errors: 1,
-        errorRepos: [message],
-        status: 'failed',
+        errors: warnings.length ? 1 : 0,
+        errorRepos: warnings,
+        status: warnings.length ? 'partial' : 'ok',
         kind: 'restore',
       });
-      patchProgress({ phase: 'error', errors: 1, current: 1 });
+    } catch (err) {
+      const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+      historyWarning = `Refs were pushed, but the restore could not be saved to run history: ${message}`;
+    }
+    const reported = historyWarning ? [...warnings, historyWarning] : warnings;
+    note({ phase: 'done', current: 1 });
+    return { ...base, warnings: reported, created, unarchived };
+  } catch (err) {
+    const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+    if (!dryRun) {
+      try {
+        appendRunRecord({
+          entryId: 'restore',
+          label,
+          runDir: snapshot.linkPath,
+          startedAt,
+          completedAt: new Date().toISOString(),
+          durationMs: Date.now() - startedMs,
+          total: 1,
+          succeeded: 0,
+          skipped: 0,
+          errors: 1,
+          errorRepos: [message],
+          status: 'failed',
+          kind: 'restore',
+        });
+      } catch {
+        // The restore outcome is the error above. A history write must not replace it.
+      }
+      note({ phase: 'error', errors: 1, current: 1 });
     }
     if (err instanceof RestoreBlockedError) {
       throw new RestoreBlockedError(err.code, message, err.inspection);
@@ -586,8 +618,10 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     throw new Error(message);
   } finally {
     if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
-    markProgressDone();
-    endOperation();
+    if (!dryRun) {
+      markProgressDone();
+      endOperation();
+    }
   }
 }
 

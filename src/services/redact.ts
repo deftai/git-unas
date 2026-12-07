@@ -4,9 +4,10 @@ const TOKEN_PREFIX = /\b((?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]+)/g;
 /**
  * Remove GitHub tokens and other supplied secrets from a string before it is
  * logged, stored in run history, or returned by the API.
- * Short secrets (under 8 characters) are not substituted, so a one-letter
+ * Secrets shorter than 4 characters are not substituted, so a one-letter
  * passphrase cannot blank out an error message. URL userinfo and well-known
- * token prefixes are always removed.
+ * token prefixes (ghp_, github_pat_, and the other GitHub token prefixes) are
+ * always removed.
  */
 export function redactSecrets(text: string, secrets?: Array<string | null | undefined>): string {
   let out = text.replace(TOKEN_URL, 'x-access-token:***');
@@ -18,7 +19,7 @@ export function redactSecrets(text: string, secrets?: Array<string | null | unde
     return `${prefix}***`;
   });
   const list = [
-    ...new Set((secrets ?? []).filter((s): s is string => typeof s === 'string' && s.length >= 8)),
+    ...new Set((secrets ?? []).filter((s): s is string => typeof s === 'string' && s.length >= 4)),
   ];
   list.sort((a, b) => b.length - a.length);
   for (const secret of list) {

@@ -90,7 +90,7 @@ import {
   addRestoreTarget,
   removeRestoreTarget,
 } from '../src/services/archiveService';
-import { listOrgRepos } from '../src/services/githubService';
+import { listOrgRepos, validateToken } from '../src/services/githubService';
 import {
   executeRestore,
   previewRestore,
@@ -449,6 +449,21 @@ describe('POST /api/archive/run/:id', () => {
     const res = await request(app).post('/api/archive/run/bad-id').send({});
     expect(res.status).toBe(500);
     expect(res.body.error).toMatch(/no entry/);
+  });
+});
+
+describe('POST /api/archive/config/validate-token redaction', () => {
+  it('does not return the submitted token in the error', async () => {
+    (validateToken as jest.Mock).mockRejectedValueOnce(
+      new Error('GitHub rejected ghp_supersecretvalue'),
+    );
+    const app = await getApp();
+    const res = await request(app)
+      .post('/api/archive/config/validate-token')
+      .send({ token: 'ghp_supersecretvalue' });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).not.toContain('ghp_supersecretvalue');
+    expect(res.body.error).toMatch(/ghp_\*\*\*/);
   });
 });
 
