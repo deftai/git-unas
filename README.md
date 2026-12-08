@@ -95,8 +95,9 @@ git-unas (Node.js/TypeScript — single ARM64 binary)
   ├── GET  /api/archive/snapshots     → runs and repos, symlinks resolved
   ├── GET/POST /api/archive/restore-targets
   ├── PATCH/DELETE /api/archive/restore-targets/:id
+  ├── POST /api/archive/restore/metadata → categories stored with one snapshot
   ├── POST /api/archive/restore/preview → refs that would be pushed; no write
-  └── POST /api/archive/restore       → decrypt, extract, push heads and tags
+  └── POST /api/archive/restore       → decrypt, extract, push heads and tags, then selected metadata
 
 Persistence
   /etc/git-unas/schedule.json         ← scheduled backup config
@@ -210,7 +211,7 @@ ARCHIVE_RUNS_PATH=/etc/git-unas/archive-runs.json
 `token` on an org entry — optional. Use it when the global token cannot read that org.
 `restoreTargets` — owners a snapshot may be pushed into besides its original owner. Each target can carry its own write token. `enterprise` here is the same display-only label.
 
-Run folders are `<owner>_YYYY-MM-DD_HH-MM-SS-mmm/` for an org and `<owner>__<repo>_YYYY-MM-DD_HH-MM-SS-mmm/` for a single repo. Files inside are `<owner>__<repo>.tar.gz` (or `.tar.gz.unas`). The cache key is `owner/repo`. Retention deletes only that owner's folders, so two orgs that both have a repo named `api` do not collide and do not prune each other.
+Run folders are `<owner>_YYYY-MM-DD_HH-MM-SS-mmm/` for an org and `<owner>__<repo>_YYYY-MM-DD_HH-MM-SS-mmm/` for a single repo. Files inside are `<owner>__<repo>.tar.gz` (or `.tar.gz.unas`) plus `<owner>__<repo>.meta.tar.gz` (or `.meta.tar.gz.unas`) when metadata backup is on. The cache key is `owner/repo`. Retention deletes only that owner's folders, so two orgs that both have a repo named `api` do not collide and do not prune each other. Metadata is fetched even when the git snapshot is an unchanged symlink, because issues can change without `pushed_at` changing. An entry can turn metadata off, and can turn individual categories off. Both default to on.
 
 All settings are managed via the admin UI. Changes take effect immediately without a service restart. Tokens are stored on the device and are masked (`***`) in every API response.
 
@@ -222,18 +223,40 @@ Enterprise org listing (`GET /enterprises/{enterprise}/organizations`) is not ca
 
 | Action | Fine-grained | Classic |
 |---|---|---|
-| Archive (clone) | Resource owner = that org. Repository: **Contents: read**, **Metadata: read**. | `repo` |
+| Archive (git mirror) | Resource owner = that org. Repository: **Contents: read**, **Metadata: read**. | `repo` |
+| Archive (metadata) | Same owner. Repository **read**: Contents, Metadata, Issues, Pull requests, Administration (branch protection, settings, deploy keys), Webhooks, Actions, Dependabot alerts. Organization **read**: Projects, Members (teams). | `repo` covers the repository reads. Projects and team membership still need an org-scoped token that can read them. |
 | List orgs | No extra org-admin scope. `/user/orgs` is enough. | authenticated user |
-| Restore into an existing repo | Resource owner = the target. **Contents: write**. **Administration: write** to set the default branch or unarchive. | `repo`, and admin on the repo to change settings |
+| Restore git data | Resource owner = the target. **Contents: write**. **Administration: write** to set the default branch or unarchive. **Workflows: read and write** when the snapshot contains `.github/workflows` (this blocked a bswarm restore). | `repo`, plus the `workflow` scope when workflows are present |
+| Restore metadata | The write equivalents of the archive metadata permissions: Issues, Pull requests, Administration, Webhooks, Actions (variables), Projects. Collaborators and teams stay off unless you opt in. | `repo` |
 | Create the target repo | **Administration: write** on the target owner, and the user must be allowed to create repositories there. | `repo` |
 
-`admin:org` and enterprise admin are not required.
+`admin:org` and enterprise admin are not required and are not requested.
+
+A category the token cannot read is skipped. The git mirror is still saved. The metadata manifest records the skip.
 
 The restore token is separate from the archive token so a read-only archive token never needs write access. Resolution order for a push: one-off token typed at restore time, then the target's token, then the global restore token, then the org entry's token, then the archive token. Before any push, git-unas asks GitHub whether that token can create or push in the target org and stops with the reason if it cannot.
 
 ### Restore
 
-Restore copies git objects only: commits, branches (`refs/heads/*`), and tags (`refs/tags/*`). Issues, pull requests, releases, wikis, and repository settings are not in the archive and are not restored. `refs/pull/*` is not pushed. The push uses explicit refspecs, not `git push --mirror`, because GitHub rejects pull-request refs and `--mirror` would delete refs that exist only on the target.
+Restore pushes commits, branches (`refs/heads/*`), and tags (`refs/tags/*`), then the metadata categories checked for that snapshot. `refs/pull/*` is not pushed. The push uses explicit refspecs, not `git push --mirror`, because GitHub rejects pull-request refs and `--mirror` would delete refs that exist only on the target.
+
+Metadata is a sibling archive, `<owner>__<repo>.meta.tar.gz` (or `.unas` when encryption is on), next to the git tarball. A snapshot from before 1.4.0 has no metadata file. The Restore tab says so and restores git data only. Each category is best-effort on the way in and on the way out: a 403 or 404 is logged (tokens redacted) and recorded in `manifest.json` instead of failing the repository.
+
+After you pick a snapshot, the Restore tab lists the categories in that manifest. Collaborators and teams are unchecked. The restore order is: create the repository and push git refs, repository settings and topics, labels, milestones, wiki, releases and their assets, issues and pull requests in original number order, branch protection, inactive webhooks, deploy keys, collaborators and teams if you opted in, a best-effort Projects v2 project, then Actions variables.
+
+GitHub cannot restore these faithfully:
+
+- **Authorship and timestamps.** Issue, pull request, and comment bodies are prefixed with `Originally by @user on <date>`. The acting user is whoever owns the restore token.
+- **Closed and merged pull requests.** They become closed issues, with the original head and base and a diff stat. An open pull request is recreated only when both branches exist after the git push. Otherwise it becomes an issue too.
+- **Issue and pull request numbers.** They line up when the target is empty, including closed placeholders for numbers that were deleted. If more than 500 numbers are missing, placeholders are skipped so a restore cannot create tens of thousands of issues. A target that already has issues keeps GitHub's own numbering.
+- **Webhook secrets.** GitHub never returns them. Restored hooks are created inactive until you enter the secret again.
+- **Actions secret values.** Only the names are stored. Actions variable values are restored.
+- **Issue attachments.** Downloadable files are kept in the metadata archive. GitHub does not offer a way to reattach them, so the original links stay in the body.
+- **Projects v2 items.** The project title can be recreated. Fields, items, and status are stored and not imported.
+- **Dependabot alerts.** GitHub regenerates them. They are not imported.
+- **Branch protection and rulesets.** The saved document is sent back. GitHub often rejects fields that were only in the export, and that category is then marked failed in the restore report.
+
+The preflight check reads `x-oauth-scopes` before the push. A classic token that lacks `workflow` is stopped, with that reason, when the snapshot contains `.github/workflows`. A fine-grained token does not reveal the Workflows permission, so the same snapshot produces a warning and, if GitHub rejects the push, the same explanation.
 
 Pick a snapshot (the latest is selected by default; symlinks are followed to the real tarball). The target dropdown lists the snapshot's owner plus every restore target and org archive entry, grouped by the optional enterprise label. The source owner is the default. The repo name can be changed, so a `deftai` repo can be restored into `deft-internal` under the same or a different name.
 
@@ -337,6 +360,13 @@ npm test
 Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm64). The binary is a self-contained Node.js 22 executable — no Node.js installation required on the device.
 
 ## Changelog
+
+### v1.4.0
+- **GitHub metadata backup** — each repository run also writes `<owner>__<repo>.meta.tar.gz` (encrypted when the git archive is). Issues, pull requests, releases and assets, wiki, labels, milestones, settings, branch protection, webhooks, deploy keys, collaborators, teams, Projects v2, Dependabot alerts, and Actions workflow names plus secret names and variable values. Git LFS objects are fetched into the mirror when `git-lfs` is installed. A 403 or 404 skips that category and records it in `manifest.json`. Older snapshots without metadata still restore.
+- **Metadata restore** — the Restore tab shows the categories in the manifest. Issues and pull requests are recreated in original number order, with placeholders for gaps. Closed pull requests become closed issues. Webhooks are created inactive. Collaborators and teams are off unless selected. The UI shows a created/skipped/failed report.
+- **Workflows permission** — a classic token must include the `workflow` scope before a snapshot that contains `.github/workflows` can be pushed. The error names the missing permission.
+- **Token docs** — archive metadata reads and restore writes are listed. `admin:org` is still not required.
+- What GitHub cannot restore faithfully (author, timestamp, webhook secrets, Actions secret values, closed pull requests) is documented above. Package version only. No tag and no release.
 
 ### v1.3.20
 - **Restore file list on UniFi Drive** — snapshot containment checks compare `realpath` of the archive directory with `realpath` of the file. A base directory reached through a symlink or bind mount no longer marks every tarball broken.

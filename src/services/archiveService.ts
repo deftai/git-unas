@@ -8,6 +8,7 @@ import { listOrgRepos } from './githubService';
 import { encryptFile } from './encryptService';
 import { notifyRun } from './notifyService';
 import { redactSecrets } from './redact';
+import { writeMetadataArchive, LfsResult } from './metadata/backup';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -41,6 +42,13 @@ export interface ArchiveEntry {
   token?: string | null;
   /** Display-only grouping. Not used in paths, cache keys, or GitHub calls. */
   enterprise?: string | null;
+  /**
+   * Back up GitHub metadata next to the git mirror. Absent means on, so
+   * entries saved before metadata existed keep the new default.
+   */
+  metadataBackup?: boolean | null;
+  /** Category id → false disables that category. A missing key means on. */
+  metadataCategories?: Record<string, boolean> | null;
 }
 
 /** A pre-configured GitHub owner that restore is allowed to push into. */
@@ -443,6 +451,7 @@ export async function archiveRepo(
   try {
     const repoUrl = `https://x-access-token:${config.githubToken}@github.com/${owner}/${repo}.git`;
     await runCommand('git', ['clone', '--mirror', '--', repoUrl, cloneDir]);
+    await fetchLfsIntoMirror(cloneDir);
 
     const tarName = `${owner}__${repo}.tar.gz`;
     const tarPath = path.join(destDir, tarName);
@@ -468,6 +477,53 @@ export async function archiveRepo(
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+let lastLfs: LfsResult = { status: 'skipped', reason: 'not run' };
+
+/**
+ * Pull Git LFS objects into the mirror before it is tarred. A missing git-lfs
+ * binary, or a repo that does not use LFS, is recorded and does not fail the archive.
+ */
+async function fetchLfsIntoMirror(cloneDir: string): Promise<void> {
+  if (process.env.GIT_UNAS_SKIP_METADATA === '1') {
+    lastLfs = { status: 'skipped', reason: 'metadata backup disabled for this process' };
+    return;
+  }
+  try {
+    await runCommand('git', ['-C', cloneDir, 'lfs', 'version']);
+  } catch {
+    lastLfs = { status: 'skipped', reason: 'git-lfs is not available' };
+    return;
+  }
+  try {
+    await runCommand('git', ['-C', cloneDir, 'lfs', 'fetch', '--all']);
+    lastLfs = { status: 'ok' };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    lastLfs = { status: 'skipped', reason: message.slice(0, 300) };
+  }
+}
+
+async function backupMetadataFor(
+  entry: ArchiveEntry,
+  config: ArchiveConfig,
+  owner: string,
+  repo: string,
+  runDir: string,
+  lfs: LfsResult,
+): Promise<void> {
+  if (entry.metadataBackup === false) return;
+  await writeMetadataArchive({
+    token: tokenForEntry(config, entry),
+    owner,
+    repo,
+    runDir,
+    enabled: entry.metadataCategories,
+    lfs,
+    encrypt: config.encrypt,
+    passphrase: config.passphrase,
+  });
 }
 
 /** Token used to clone this entry. Per-entry token wins over the global archive token. */
@@ -538,6 +594,10 @@ async function archiveOrgEntryBody(
       try {
         const linkPath = symlinkRepo(cached.archivePath, runDir, archiveFilename);
         skipProgress(r.name);
+        await backupMetadataFor(entry, config, entry.owner, r.name, runDir, {
+          status: 'skipped',
+          reason: 'git snapshot unchanged; LFS objects stay in the previous mirror',
+        });
         results.push({ repo: r.name, status: 'skipped', message: linkPath });
         continue;
       } catch {
@@ -548,6 +608,7 @@ async function archiveOrgEntryBody(
     // --- Full archive ---
     try {
       const dest = await archiveRepo(entry.owner, r.name, entryConfig, retention, runDir);
+      await backupMetadataFor(entry, config, entry.owner, r.name, runDir, lastLfs);
       cache[cacheKey] = { pushedAt: r.pushed_at, archivePath: dest };
       cacheChanged = true;
       advanceProgress(r.name, false);
@@ -765,6 +826,7 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
       const entryConfig: ArchiveConfig = { ...config, githubToken: tokenForEntry(config, entry) };
       try {
         const dest = await archiveRepo(entry.owner, entry.repo!, entryConfig, retention, runDir);
+        await backupMetadataFor(entry, config, entry.owner, entry.repo!, runDir, lastLfs);
         advanceProgress(entry.repo!, false);
         completeProgress(runDir, []);
         updateEntryStatus(entry.id, 'ok', dest);

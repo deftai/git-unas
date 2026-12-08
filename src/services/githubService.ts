@@ -283,7 +283,7 @@ export async function createRepo(
     name: opts.repo,
     private: opts.makePrivate,
     auto_init: false,
-    description: 'Restored from a git-unas archive (git data only)',
+    description: 'Restored from a git-unas archive',
   });
   if (opts.ownerType === 'org') {
     await ghFetch(`/orgs/${encodeURIComponent(opts.owner)}/repos`, token, { method: 'POST', body });

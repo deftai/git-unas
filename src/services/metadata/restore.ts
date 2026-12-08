@@ -1,0 +1,606 @@
+import fs from 'fs';
+import path from 'path';
+import { spawn } from 'child_process';
+import { redactSecrets } from '../redact';
+import { ghJson, SleepFn, throttleWrite } from './githubClient';
+import { planNumberedRestore } from './restorePlan';
+import { NumberedBackupItem } from './types';
+
+export interface CategoryReport {
+  created: number;
+  skipped: number;
+  failed: number;
+  notes: string[];
+}
+
+export interface MetadataRestoreReport {
+  categories: Record<string, CategoryReport>;
+}
+
+function blank(): CategoryReport {
+  return { created: 0, skipped: 0, failed: 0, notes: [] };
+}
+
+function ensure(report: MetadataRestoreReport, name: string): CategoryReport {
+  if (!report.categories[name]) report.categories[name] = blank();
+  return report.categories[name];
+}
+
+function noteOf(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.slice(0, 300);
+}
+
+function readJson<T>(dir: string, name: string): T | null {
+  const file = path.join(dir, name);
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
+}
+
+function loginOf(value: unknown): string {
+  if (!value || typeof value !== 'object') return '';
+  const login = (value as { login?: unknown }).login;
+  return typeof login === 'string' ? login : '';
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+function commentsOf(value: unknown): { user: string; createdAt: string; body: string }[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((entry) => {
+    const row = asRecord(entry);
+    return {
+      user: loginOf(row.user),
+      createdAt: typeof row.created_at === 'string' ? row.created_at : '',
+      body: typeof row.body === 'string' ? row.body : '',
+    };
+  });
+}
+
+export function numberedFromBackup(dir: string): NumberedBackupItem[] {
+  const issues = readJson<Record<string, unknown>[]>(dir, 'issues.json') ?? [];
+  const pulls = readJson<Record<string, unknown>[]>(dir, 'pulls.json') ?? [];
+  const items: NumberedBackupItem[] = [];
+  for (const issue of issues) {
+    const number = Number(issue.number);
+    if (!Number.isInteger(number)) continue;
+    items.push({
+      kind: 'issue',
+      number,
+      state: String(issue.state || 'open'),
+      title: String(issue.title || ''),
+      body: typeof issue.body === 'string' ? issue.body : '',
+      user: loginOf(issue.user),
+      createdAt: typeof issue.created_at === 'string' ? issue.created_at : '',
+      closedAt: typeof issue.closed_at === 'string' ? issue.closed_at : null,
+      comments: commentsOf(issue.comments),
+    });
+  }
+  for (const pull of pulls) {
+    const number = Number(pull.number);
+    if (!Number.isInteger(number)) continue;
+    const head = asRecord(pull.head);
+    const base = asRecord(pull.base);
+    const additions = Number(pull.additions || 0);
+    const deletions = Number(pull.deletions || 0);
+    const changed = Number(pull.changed_files || 0);
+    const reviewComments = commentsOf(pull.review_comments);
+    const reviews = commentsOf(pull.reviews);
+    items.push({
+      kind: 'pull',
+      number,
+      state: String(pull.state || 'closed'),
+      title: String(pull.title || ''),
+      body: typeof pull.body === 'string' ? pull.body : '',
+      user: loginOf(pull.user),
+      createdAt: typeof pull.created_at === 'string' ? pull.created_at : '',
+      merged: pull.merged === true || typeof pull.merged_at === 'string',
+      headRef: typeof head.ref === 'string' ? head.ref : undefined,
+      baseRef: typeof base.ref === 'string' ? base.ref : undefined,
+      headSha: typeof head.sha === 'string' ? head.sha : undefined,
+      baseSha: typeof base.sha === 'string' ? base.sha : undefined,
+      htmlUrl: typeof pull.html_url === 'string' ? pull.html_url : undefined,
+      diffStat: `+${additions} -${deletions} across ${changed} files`,
+      comments: [...commentsOf(pull.issue_comments), ...reviewComments, ...reviews],
+    });
+  }
+  return items;
+}
+
+function runGit(args: string[], secrets: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('git', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const out: string[] = [];
+    proc.stdout.on('data', (d: Buffer) => out.push(d.toString()));
+    proc.stderr.on('data', (d: Buffer) => out.push(d.toString()));
+    proc.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(redactSecrets(out.join(''), secrets).slice(0, 300)));
+    });
+    proc.on('error', (err) => reject(err));
+  });
+}
+
+export async function restoreMetadata(options: {
+  token: string;
+  owner: string;
+  repo: string;
+  metaDir: string;
+  categories: string[];
+  branches: Set<string>;
+  sleep?: SleepFn;
+}): Promise<MetadataRestoreReport> {
+  const { token, owner, repo, metaDir, branches } = options;
+  const selected = new Set(options.categories);
+  const sleep = options.sleep;
+  const report: MetadataRestoreReport = { categories: {} };
+  const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const want = (name: string) => selected.has(name);
+
+  async function write(category: string, fn: () => Promise<void>): Promise<boolean> {
+    const row = ensure(report, category);
+    await throttleWrite(sleep);
+    try {
+      await fn();
+      row.created++;
+      return true;
+    } catch (err) {
+      const message = noteOf(err);
+      if (/already exists|422/i.test(message)) {
+        row.skipped++;
+      } else {
+        row.failed++;
+      }
+      if (row.notes.length < 8) row.notes.push(message);
+      return false;
+    }
+  }
+
+  if (want('settings')) {
+    const settings = readJson<Record<string, unknown>>(metaDir, 'settings.json');
+    if (!settings) {
+      ensure(report, 'settings').skipped++;
+      ensure(report, 'settings').notes.push('settings.json was not in the metadata archive');
+    } else {
+      await write('settings', async () => {
+        await ghJson(token, base, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            description: settings.description,
+            homepage: settings.homepage,
+            has_issues: settings.has_issues,
+            has_wiki: settings.has_wiki,
+            has_projects: settings.has_projects,
+            is_template: settings.is_template,
+            allow_merge_commit: settings.allow_merge_commit,
+            allow_squash_merge: settings.allow_squash_merge,
+            allow_rebase_merge: settings.allow_rebase_merge,
+            delete_branch_on_merge: settings.delete_branch_on_merge,
+            allow_auto_merge: settings.allow_auto_merge,
+            squash_merge_commit_title: settings.squash_merge_commit_title,
+            squash_merge_commit_message: settings.squash_merge_commit_message,
+            merge_commit_title: settings.merge_commit_title,
+            merge_commit_message: settings.merge_commit_message,
+          }),
+        });
+      });
+      const topics = Array.isArray(settings.topics)
+        ? settings.topics.filter((t) => typeof t === 'string')
+        : [];
+      await write('settings', async () => {
+        await ghJson(token, `${base}/topics`, {
+          method: 'PUT',
+          body: JSON.stringify({ names: topics }),
+        });
+      });
+      ensure(report, 'settings').notes.push(
+        'Visibility was left as the restore created it. Original authorship and timestamps cannot be restored.',
+      );
+    }
+  }
+
+  const labelNames = new Set<string>();
+  if (want('labels')) {
+    const labels = readJson<Record<string, unknown>[]>(metaDir, 'labels.json') ?? [];
+    for (const label of labels) {
+      const name = String(label.name || '');
+      if (!name) continue;
+      labelNames.add(name);
+      await write('labels', async () => {
+        await ghJson(token, `${base}/labels`, {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            color: label.color || 'ededed',
+            description: label.description || '',
+          }),
+        });
+      });
+    }
+  }
+
+  const milestoneByTitle = new Map<string, number>();
+  if (want('milestones')) {
+    const milestones = readJson<Record<string, unknown>[]>(metaDir, 'milestones.json') ?? [];
+    for (const milestone of milestones) {
+      const title = String(milestone.title || '');
+      if (!title) continue;
+      await write('milestones', async () => {
+        const created = await ghJson<{ number?: number }>(token, `${base}/milestones`, {
+          method: 'POST',
+          body: JSON.stringify({
+            title,
+            state: milestone.state === 'closed' ? 'closed' : 'open',
+            description: milestone.description || '',
+            due_on: milestone.due_on || undefined,
+          }),
+        });
+        if (created.data.number) milestoneByTitle.set(title, created.data.number);
+      });
+    }
+  }
+
+  if (want('wiki')) {
+    const wikiDir = path.join(metaDir, 'wiki.git');
+    if (!fs.existsSync(wikiDir)) {
+      ensure(report, 'wiki').skipped++;
+      ensure(report, 'wiki').notes.push('No wiki was stored with this snapshot');
+    } else {
+      await write('wiki', async () => {
+        const remote = `https://x-access-token:${token}@github.com/${owner}/${repo}.wiki.git`;
+        await runGit(
+          [
+            '-C',
+            wikiDir,
+            'push',
+            '--',
+            remote,
+            'refs/heads/*:refs/heads/*',
+            'refs/tags/*:refs/tags/*',
+          ],
+          [token],
+        );
+      });
+    }
+  }
+
+  if (want('releases')) {
+    const releases = readJson<Record<string, unknown>[]>(metaDir, 'releases.json') ?? [];
+    for (const release of releases) {
+      await write('releases', async () => {
+        const created = await ghJson<{ id?: number }>(token, `${base}/releases`, {
+          method: 'POST',
+          body: JSON.stringify({
+            tag_name: release.tag_name,
+            name: release.name,
+            body: release.body || '',
+            draft: release.draft === true,
+            prerelease: release.prerelease === true,
+            make_latest: release.make_latest === false ? 'false' : undefined,
+            target_commitish: release.target_commitish,
+          }),
+        });
+        const releaseId = created.data.id;
+        const saved = Array.isArray(release.downloaded_assets)
+          ? (release.downloaded_assets as { name?: string; file?: string }[])
+          : [];
+        if (!releaseId) return;
+        for (const asset of saved) {
+          if (!asset.file || !asset.name) continue;
+          const filePath = path.join(metaDir, 'release-assets', asset.file);
+          if (!fs.existsSync(filePath)) continue;
+          const upload = `https://uploads.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${releaseId}/assets?name=${encodeURIComponent(asset.name)}`;
+          const res = await fetch(upload, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/octet-stream',
+              Accept: 'application/vnd.github+json',
+            },
+            body: fs.readFileSync(filePath),
+          });
+          if (!res.ok) {
+            throw new Error(`Release asset ${asset.name} upload failed (${res.status})`);
+          }
+        }
+      });
+    }
+  }
+
+  if (want('issues') || want('pullRequests')) {
+    const items = numberedFromBackup(metaDir).filter((item) => {
+      if (item.kind === 'issue') return want('issues');
+      return want('pullRequests');
+    });
+    const plan = planNumberedRestore(items, branches);
+    const highest = items.reduce((max, item) => Math.max(max, item.number), 0);
+    if (highest - items.length > 500) {
+      ensure(report, 'issues').notes.push(
+        'More than 500 issue numbers were missing, so placeholders were not inserted and GitHub numbers will not match the backup.',
+      );
+    }
+    const rawIssues = readJson<Record<string, unknown>[]>(metaDir, 'issues.json') ?? [];
+    const rawPulls = readJson<Record<string, unknown>[]>(metaDir, 'pulls.json') ?? [];
+    const rawByNumber = new Map<number, Record<string, unknown>>();
+    for (const row of [...rawIssues, ...rawPulls]) rawByNumber.set(Number(row.number), row);
+    const newIdByNumber = new Map<number, number>();
+    const pullNumbers = new Set(
+      items.filter((item) => item.kind === 'pull').map((item) => item.number),
+    );
+
+    for (const step of plan) {
+      const category =
+        step.action === 'pull' || pullNumbers.has(step.sourceNumber) ? 'pullRequests' : 'issues';
+      if (step.action === 'placeholder' && !want('issues')) {
+        ensure(report, 'issues').notes.push(
+          `Placeholder for #${step.sourceNumber} was not created because issues were not selected, so later numbers may not match.`,
+        );
+        continue;
+      }
+      let createdNumber: number | undefined;
+      const ok = await write(category, async () => {
+        if (step.action === 'pull' && step.headRef && step.baseRef) {
+          const created = await ghJson<{ number?: number }>(token, `${base}/pulls`, {
+            method: 'POST',
+            body: JSON.stringify({
+              title: step.title,
+              body: step.body,
+              head: step.headRef,
+              base: step.baseRef,
+            }),
+          });
+          createdNumber = created.data.number;
+          return;
+        }
+        const raw = rawByNumber.get(step.sourceNumber);
+        const labels = Array.isArray(raw?.labels)
+          ? (raw.labels as { name?: string }[])
+              .map((label) => label.name)
+              .filter((name): name is string => !!name && labelNames.has(name))
+          : [];
+        const milestoneTitle =
+          raw?.milestone && typeof raw.milestone === 'object'
+            ? String((raw.milestone as { title?: string }).title || '')
+            : '';
+        const created = await ghJson<{ number?: number; id?: number }>(token, `${base}/issues`, {
+          method: 'POST',
+          body: JSON.stringify({
+            title: step.title,
+            body: step.body,
+            labels: step.action === 'placeholder' ? [] : labels,
+            milestone: milestoneTitle ? milestoneByTitle.get(milestoneTitle) : undefined,
+          }),
+        });
+        createdNumber = created.data.number;
+        if (created.data.id) newIdByNumber.set(step.sourceNumber, created.data.id);
+        if (step.close && created.data.number) {
+          await ghJson(token, `${base}/issues/${created.data.number}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ state: 'closed', state_reason: 'completed' }),
+          });
+        }
+      });
+      if (!ok || !createdNumber) continue;
+      const source = items.find((item) => item.number === step.sourceNumber);
+      for (const comment of source?.comments ?? []) {
+        const prefix = comment.user
+          ? `> Originally by @${comment.user} on ${comment.createdAt || 'an unknown date'}.\n\n`
+          : '';
+        await write(category, async () => {
+          await ghJson(token, `${base}/issues/${createdNumber}/comments`, {
+            method: 'POST',
+            body: JSON.stringify({ body: `${prefix}${comment.body || ''}`.trim() }),
+          });
+        });
+      }
+    }
+
+    if (want('issues')) {
+      for (const issue of rawIssues) {
+        const parent = Number(issue.number);
+        const parentId = newIdByNumber.get(parent);
+        const subs = Array.isArray(issue.sub_issues) ? issue.sub_issues : [];
+        for (const sub of subs) {
+          const subNumber = Number(asRecord(sub).number);
+          const subId = newIdByNumber.get(subNumber);
+          if (!parentId || !subId) continue;
+          await write('issues', async () => {
+            await ghJson(token, `${base}/issues/${parent}/sub_issues`, {
+              method: 'POST',
+              body: JSON.stringify({ sub_issue_id: subId }),
+            });
+          });
+        }
+      }
+      ensure(report, 'issues').notes.push(
+        'Issue and pull-request numbers match the backup only when the target had no issues yet. ' +
+          'Authors and timestamps are GitHub\'s, with an "Originally by" header. ' +
+          'Downloaded issue attachments are kept in the archive; GitHub does not provide a way to reattach them, so the original links remain in the body.',
+      );
+    }
+  }
+
+  if (want('branchProtection')) {
+    const saved = readJson<{ branch?: string; protection?: unknown; rulesets?: unknown[] }>(
+      metaDir,
+      'branch-protection.json',
+    );
+    if (!saved?.protection) {
+      ensure(report, 'branchProtection').skipped++;
+      ensure(report, 'branchProtection').notes.push(
+        'No branch protection was readable in the backup',
+      );
+    } else {
+      await write('branchProtection', async () => {
+        const branch = saved.branch || 'main';
+        await ghJson(token, `${base}/branches/${encodeURIComponent(branch)}/protection`, {
+          method: 'PUT',
+          body: JSON.stringify(saved.protection),
+        });
+      });
+    }
+    for (const ruleset of saved?.rulesets ?? []) {
+      await write('branchProtection', async () => {
+        await ghJson(token, `${base}/rulesets`, {
+          method: 'POST',
+          body: JSON.stringify(ruleset),
+        });
+      });
+    }
+  }
+
+  if (want('webhooks')) {
+    const hooks = readJson<Record<string, unknown>[]>(metaDir, 'webhooks.json') ?? [];
+    for (const hook of hooks) {
+      const config = asRecord(hook.config);
+      delete config.secret;
+      await write('webhooks', async () => {
+        await ghJson(token, `${base}/hooks`, {
+          method: 'POST',
+          body: JSON.stringify({
+            name: hook.name || 'web',
+            active: false,
+            events: hook.events || ['push'],
+            config,
+          }),
+        });
+      });
+    }
+    if (hooks.length) {
+      ensure(report, 'webhooks').notes.push(
+        'Webhooks were created inactive. GitHub never returns webhook secrets, so each secret must be entered again before the hook is enabled.',
+      );
+    }
+  }
+
+  if (want('deployKeys')) {
+    const keys = readJson<Record<string, unknown>[]>(metaDir, 'deploy-keys.json') ?? [];
+    for (const key of keys) {
+      if (typeof key.key !== 'string') continue;
+      await write('deployKeys', async () => {
+        await ghJson(token, `${base}/keys`, {
+          method: 'POST',
+          body: JSON.stringify({
+            title: key.title || 'restored deploy key',
+            key: key.key,
+            read_only: key.read_only !== false,
+          }),
+        });
+      });
+    }
+  }
+
+  if (want('collaborators')) {
+    const people = readJson<Record<string, unknown>[]>(metaDir, 'collaborators.json') ?? [];
+    for (const person of people) {
+      const login = loginOf(person) || String(person.login || '');
+      if (!login) continue;
+      const role = asRecord(person).role_name;
+      await write('collaborators', async () => {
+        await ghJson(token, `${base}/collaborators/${encodeURIComponent(login)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ permission: typeof role === 'string' ? role : 'push' }),
+        });
+      });
+    }
+  }
+
+  if (want('teams')) {
+    const teams = readJson<Record<string, unknown>[]>(metaDir, 'teams.json') ?? [];
+    for (const team of teams) {
+      const slug = String(team.slug || '');
+      if (!slug) continue;
+      await write('teams', async () => {
+        await ghJson(
+          token,
+          `/orgs/${encodeURIComponent(owner)}/teams/${encodeURIComponent(slug)}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({ permission: team.permission || 'push' }),
+          },
+        );
+      });
+    }
+  }
+
+  if (want('projects')) {
+    const projects = readJson<Record<string, unknown>[]>(metaDir, 'projects.json') ?? [];
+    if (projects.length === 0) {
+      ensure(report, 'projects').skipped++;
+      ensure(report, 'projects').notes.push('No Projects v2 were linked to this repository');
+    }
+    for (const project of projects) {
+      await write('projects', async () => {
+        const ownerRes = await ghJson<{ data?: { repository?: { owner?: { id?: string } } } }>(
+          token,
+          '/graphql',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              query:
+                'query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ owner { id } } }',
+              variables: { owner, name: repo },
+            }),
+          },
+        );
+        const ownerId = ownerRes.data.data?.repository?.owner?.id;
+        if (!ownerId) throw new Error('Could not resolve the repository owner id for Projects v2');
+        await ghJson(token, '/graphql', {
+          method: 'POST',
+          body: JSON.stringify({
+            query:
+              'mutation($ownerId:ID!,$title:String!){ createProjectV2(input:{ownerId:$ownerId,title:$title}){ projectV2 { id } } }',
+            variables: { ownerId, title: String(project.title || 'Restored project') },
+          }),
+        });
+      });
+    }
+    if (projects.length) {
+      ensure(report, 'projects').notes.push(
+        'Projects v2 items, field values, and status are backed up but not recreated. GitHub has no import for an existing project board.',
+      );
+    }
+  }
+
+  if (want('actions')) {
+    const actions = readJson<{
+      secretNames?: string[];
+      variables?: { name?: string; value?: string }[];
+    }>(metaDir, 'actions.json');
+    const secrets = actions?.secretNames ?? [];
+    if (secrets.length) {
+      const row = ensure(report, 'actions');
+      row.skipped += secrets.length;
+      row.notes.push(
+        `Actions secret values are not readable and were not restored (${secrets.join(', ')}). Recreate them in GitHub.`,
+      );
+    }
+    for (const variable of actions?.variables ?? []) {
+      if (!variable.name) continue;
+      await write('actions', async () => {
+        await ghJson(token, `${base}/actions/variables`, {
+          method: 'POST',
+          body: JSON.stringify({ name: variable.name, value: variable.value ?? '' }),
+        });
+      });
+    }
+  }
+
+  if (want('dependabot')) {
+    ensure(report, 'dependabot').skipped++;
+    ensure(report, 'dependabot').notes.push(
+      'Dependabot alerts are generated by GitHub from the dependency graph and are not imported.',
+    );
+  }
+
+  if (want('lfs')) {
+    ensure(report, 'lfs').skipped++;
+    ensure(report, 'lfs').notes.push(
+      'LFS objects are fetched into the git mirror at backup time and travel with the git push. There is no separate LFS restore step.',
+    );
+  }
+
+  return report;
+}

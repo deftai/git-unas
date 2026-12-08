@@ -397,6 +397,11 @@ Restore copies commits, branches, and tags only. Issues, pull requests, releases
       <option value="90">90 days</option>
       <option value="180">180 days</option>
     </select></div>
+    <div class="row"><label></label>
+    <label style="font-size:12px;color:#c6c9cc;display:flex;gap:8px;align-items:center">
+      <input type="checkbox" id="add-repo-metadata" checked>
+      Back up GitHub metadata with the mirror
+    </label></div>
     <div class="row"><button onclick="archAddRepo()">Add repo</button></div>
     <div class="msg" id="add-repo-msg"></div>
   </div>
@@ -438,6 +443,12 @@ Restore copies commits, branches, and tags only. Issues, pull requests, releases
       <option value="90">90 days</option>
       <option value="180">180 days</option>
     </select></div>
+    <div class="row"><label></label>
+    <label style="font-size:12px;color:#c6c9cc;display:flex;gap:8px;align-items:center">
+      <input type="checkbox" id="add-org-metadata" checked onchange="document.getElementById('add-org-meta-cats').style.display=this.checked?'block':'none'">
+      Back up GitHub metadata (default on)
+    </label></div>
+    <div id="add-org-meta-cats" style="font-size:12px;color:#9aa0a6;margin:0 0 8px 0;display:grid;grid-template-columns:1fr 1fr;gap:2px 12px"></div>
     <div style="font-size:12px;color:#9aa0a6;margin:6px 0 2px 0">Repos to include:</div>
     <div class="repo-check-list" id="org-repo-list"><span style="color:#5a6172">Load repos to see list.</span></div>
     <div class="row" style="margin-top:4px">
@@ -452,12 +463,14 @@ Restore copies commits, branches, and tags only. Issues, pull requests, releases
 <!-- Restore tab -->
 <div class="tab-pane" id="arch-tab-restore">
   <p style="font-size:12px;color:#e0c290;margin:0 0 8px 0">
-  Restore pushes git commits, branches, and tags only. Issues, pull requests, releases, wikis, and repository settings are not restored.
-  Pull-request refs under <code>refs/pull/*</code> are not pushed.</p>
+  Restore pushes commits, branches, and tags, then the metadata categories you leave checked.
+  GitHub cannot keep the original author or timestamp. Closed pull requests come back as closed issues.
+  Webhook secrets and Actions secret values are not in the backup. Pull-request refs under <code>refs/pull/*</code> are not pushed.</p>
   <div class="row"><label>Snapshot repo</label>
   <select id="restore-repo" onchange="restoreSelectRepo()"></select></div>
   <div class="row"><label>Snapshot</label>
-  <select id="restore-snapshot"></select></div>
+  <select id="restore-snapshot" onchange="loadRestoreMetadata()"></select></div>
+  <div id="restore-meta" style="font-size:12px;color:#c6c9cc;margin:6px 0;display:grid;grid-template-columns:1fr 1fr;gap:2px 12px"></div>
   <div class="row"><label>Target org</label>
   <select id="restore-target" onchange="restoreSelectTarget()"></select></div>
   <div class="row"><label>Owner type</label>
@@ -497,6 +510,7 @@ Restore copies commits, branches, and tags only. Issues, pull requests, releases
     <div class="progress-bar-bg"><div class="progress-bar-fill" id="restore-progress-fill" style="width:0%"></div></div>
   </div>
   <pre id="restore-preview" style="display:none"></pre>
+  <pre id="restore-meta-report" style="display:none;white-space:pre-wrap"></pre>
   <div class="msg" id="restore-msg"></div>
   <div style="margin-top:14px;border-top:1px solid #2a3140;padding-top:10px">
     <div style="font-size:11px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px">Restore targets</div>
@@ -1033,6 +1047,33 @@ async function runNow() {
 // ---- GitHub Archive ----
 let _archConfig = {};
 
+const META_CATEGORIES = [
+  ['issues', 'Issues'],
+  ['pullRequests', 'Pull requests'],
+  ['releases', 'Releases'],
+  ['wiki', 'Wiki'],
+  ['lfs', 'Git LFS'],
+  ['labels', 'Labels'],
+  ['milestones', 'Milestones'],
+  ['settings', 'Repository settings'],
+  ['branchProtection', 'Branch protection'],
+  ['webhooks', 'Webhooks'],
+  ['deployKeys', 'Deploy keys'],
+  ['collaborators', 'Collaborators'],
+  ['teams', 'Teams'],
+  ['projects', 'Projects v2'],
+  ['dependabot', 'Dependabot alerts'],
+  ['actions', 'Actions'],
+];
+
+function renderAddOrgMetaCats() {
+  const box = document.getElementById('add-org-meta-cats');
+  if (!box || box.childElementCount) return;
+  box.innerHTML = META_CATEGORIES.map(([id, label]) =>
+    `<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" value="${id}" checked> ${label}</label>`
+  ).join('');
+}
+
 function archTab(name, btn) {
   document.querySelectorAll('#arch-tab-settings,#arch-tab-entries,#arch-tab-add,#arch-tab-history,#arch-tab-restore')
     .forEach(p => p.classList.remove('active'));
@@ -1040,7 +1081,7 @@ function archTab(name, btn) {
   btn.closest('.tab-bar').querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   if (name === 'entries') loadArchStatus();
-  if (name === 'add') archLoadOrgs();
+  if (name === 'add') { renderAddOrgMetaCats(); archLoadOrgs(); }
   if (name === 'history') loadArchHistory();
   if (name === 'restore') loadRestorePane();
 }
@@ -1158,9 +1199,20 @@ function entryRow(e) {
         </div>
         <span>${statusPill(e)}</span>
         <button onclick="archToggleEntry('${e.id}',${!e.enabled})" style="font-size:11px;padding:3px 8px;background:${e.enabled?'#1e3a5f':'#111621'};border-color:${e.enabled?'#1e6feb':'#3a4255'}">${e.enabled?'On':'Off'}</button>
+        <button onclick="archToggleMetadata('${e.id}',${e.metadataBackup === false})" style="font-size:11px;padding:3px 8px;background:${e.metadataBackup === false?'#111621':'#1e3a5f'};border-color:#3a4255">Metadata ${e.metadataBackup === false ? 'off' : 'on'}</button>
         <button onclick="archRunEntry('${e.id}')" style="font-size:11px;padding:3px 8px;background:#2a4a2a;border-color:#3a6a3a">Run</button>
         <button onclick="archRemoveEntry('${e.id}')" class="danger" style="font-size:11px;padding:3px 8px">✕</button>
       </div>`;
+}
+
+async function archToggleMetadata(id, enabled) {
+  const r = await fetch(`api/archive/entries/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ metadataBackup: enabled }),
+  });
+  if (r.ok) loadArchStatus();
+  else msg('arch-entries-msg', 'Update failed', false);
 }
 
 async function archToggleEntry(id, enabled) {
@@ -1250,7 +1302,10 @@ async function archAddRepo() {
   const retVal = document.getElementById('add-repo-retention').value;
   const retentionDays = retVal ? parseInt(retVal, 10) : null;
   if (!owner || !repo) { msg('add-repo-msg', 'Owner and repo are required', false); return; }
-  const r = await post('api/archive/entries', { type: 'repo', owner, repo, frequency, retentionDays });
+  const r = await post('api/archive/entries', {
+    type: 'repo', owner, repo, frequency, retentionDays,
+    metadataBackup: document.getElementById('add-repo-metadata').checked,
+  });
   msg('add-repo-msg', r.ok ? `Added ${owner}/${repo}` : (r.data.error || 'Failed'), r.ok);
   if (r.ok) { document.getElementById('add-repo-owner').value = ''; document.getElementById('add-repo-name').value = ''; }
 }
@@ -1346,8 +1401,14 @@ async function archAddOrg() {
   } else {
     includeRepos = checked;
   }
+  const metadataCategories = {};
+  document.querySelectorAll('#add-org-meta-cats input[type=checkbox]').forEach(box => {
+    metadataCategories[box.value] = box.checked;
+  });
   const r = await post('api/archive/entries', {
     type: 'org', owner, includeRepos, excludeRepos: [], frequency, retentionDays, enterprise, token: token || undefined,
+    metadataBackup: document.getElementById('add-org-metadata').checked,
+    metadataCategories,
   });
   msg('add-org-msg', r.ok ? `Added org ${owner} (${includeRepos.includes('*') ? 'all' : includeRepos.length} repos)` : (r.data.error || 'Failed'), r.ok);
   if (r.ok) {
@@ -1459,6 +1520,7 @@ function restoreSelectRepo() {
   }).join('');
   sel._snaps = snaps;
   document.getElementById('restore-unarchive').checked = false;
+  loadRestoreMetadata();
   const [owner, repo] = key.split('/');
   document.getElementById('restore-repo-name').value = repo || '';
   fillRestoreTargets(owner || '');
@@ -1520,14 +1582,61 @@ function restoreBody() {
     unarchive: document.getElementById('restore-unarchive').checked,
     passphrase: document.getElementById('restore-passphrase').value,
     token: document.getElementById('restore-token').value,
+    metadataCategories: Array.from(document.querySelectorAll('.restore-meta-cat:checked')).map(el => el.value),
   };
+}
+
+async function loadRestoreMetadata() {
+  const box = document.getElementById('restore-meta');
+  const snap = selectedSnapshot();
+  if (!box) return;
+  if (!snap) { box.textContent = ''; return; }
+  box.textContent = 'Reading metadata…';
+  const r = await post('api/archive/restore/metadata', {
+    runDir: snap.runDir,
+    filename: snap.filename,
+    passphrase: document.getElementById('restore-passphrase').value,
+  });
+  if (!r.ok) {
+    box.textContent = (r.data && r.data.error) || 'Could not read metadata';
+    return;
+  }
+  if (!r.data.available || !r.data.manifest) {
+    box.textContent = 'This snapshot is git data only. No metadata archive was stored with it.';
+    return;
+  }
+  const cats = r.data.manifest.categories || {};
+  box.innerHTML = META_CATEGORIES.map(([id, label]) => {
+    const row = cats[id];
+    if (!row) return '';
+    const available = row.status === 'ok';
+    const detail = available
+      ? (row.count === undefined ? 'saved' : String(row.count))
+      : ('skipped: ' + (row.reason || 'unavailable'));
+    const optional = id === 'collaborators' || id === 'teams';
+    const checked = available && !optional ? 'checked' : '';
+    const disabled = available ? '' : 'disabled';
+    return `<label style="display:flex;gap:6px;align-items:flex-start"><input type="checkbox" class="restore-meta-cat" value="${id}" ${checked} ${disabled}> <span>${label} <span style="color:#7a8190">(${escHtml(detail)})</span></span></label>`;
+  }).join('');
+}
+
+function renderMetadataReport(report) {
+  const el = document.getElementById('restore-meta-report');
+  if (!el) return;
+  if (!report || !report.categories) { el.style.display = 'none'; el.textContent = ''; return; }
+  const lines = Object.entries(report.categories).map(([name, row]) => {
+    const notes = (row.notes || []).slice(0, 2).join(' ');
+    return `${name}: created ${row.created}, skipped ${row.skipped}, failed ${row.failed}${notes ? ' — ' + notes : ''}`;
+  });
+  el.style.display = 'block';
+  el.textContent = lines.join('\n');
 }
 
 function renderRestorePreview(data) {
   const pre = document.getElementById('restore-preview');
   const refs = (data.refs || []).join('\n') || '(no branches or tags)';
   const lines = [
-    data.gitDataOnly ? 'Git data only — issues, pull requests, releases, and settings are not restored.' : '',
+    data.gitDataOnly ? 'Git data only — no metadata categories were restored.' : 'Metadata restore follows the git push.',
     `Target: ${data.target.owner}/${data.target.repo} (${data.target.ownerType})`,
     `Token: ${data.tokenSource}`,
     `Refspecs: ${(data.refspecs || []).join(' ')}`,
@@ -1614,6 +1723,7 @@ async function restoreExecute() {
   }
   document.getElementById('restore-unarchive').checked = false;
   renderRestorePreview(r.data);
+  renderMetadataReport(r.data.metadataReport);
   const warn = (r.data.warnings || []).join(' ');
   msg('restore-msg', warn ? `Restored with a warning: ${warn}` : `Restored ${body.targetOwner}/${body.targetRepo}`, !warn);
 }
