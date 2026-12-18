@@ -88,7 +88,7 @@ git-unas (Node.js/TypeScript — single ARM64 binary)
   ├── GET  /api/archive/repos?org=    → list repos in org or user repos
   ├── POST /api/archive/repos/query   → same, with an optional per-org token in the body
   ├── GET  /api/archive/status        → entries with next run + last status
-  ├── POST /api/archive/entries       → add repo or org entry (optional per-org token)
+  ├── POST /api/archive/entries       → add repo or org entry (optional per-entry token)
   ├── PATCH/DELETE /api/archive/entries/:id
   ├── POST /api/archive/run           → archive all enabled entries now
   ├── POST /api/archive/run/:id       → archive one entry now
@@ -208,7 +208,7 @@ ARCHIVE_RUNS_PATH=/etc/git-unas/archive-runs.json
 `frequency` — `"hourly"` / `"daily"` / `"weekly"` / `"monthly"` or `null` to inherit the global default.
 `retentionDays` — `1`–`180` or `null` to inherit the global default (30).
 `enterprise` — optional label used only to group orgs in the UI. It is not sent to GitHub and is not part of archive paths.
-`token` on an org entry — optional. Use it when the global token cannot read that org.
+`token` on an org or repo entry — optional. Use it when the global token cannot read that org or repo, for example a repo you administer in an org you are not a member of (a fine-grained token whose resource owner is that org).
 `restoreTargets` — owners a snapshot may be pushed into besides its original owner. Each target can carry its own write token. `enterprise` here is the same display-only label.
 
 Run folders are `<owner>_YYYY-MM-DD_HH-MM-SS-mmm/` for an org and `<owner>__<repo>_YYYY-MM-DD_HH-MM-SS-mmm/` for a single repo. Files inside are `<owner>__<repo>.tar.gz` (or `.tar.gz.unas`) plus `<owner>__<repo>.meta.tar.gz` (or `.meta.tar.gz.unas`) when metadata backup is on. The cache key is `owner/repo`. Retention deletes only that owner's folders, so two orgs that both have a repo named `api` do not collide and do not prune each other. Metadata is fetched even when the git snapshot is an unchanged symlink, because issues can change without `pushed_at` changing. An entry can turn metadata off, and can turn individual categories off. Both default to on.
@@ -360,6 +360,9 @@ npm test
 Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm64). The binary is a self-contained Node.js 22 executable — no Node.js installation required on the device.
 
 ## Changelog
+
+### v1.4.1
+- **Per-repo token** — the Add repo form takes an optional token, stored on the entry and used for that repo's git mirror and metadata. Use it for a repo in an org the global token cannot read.
 
 ### v1.4.0
 - **GitHub metadata backup** — each repository run also writes `<owner>__<repo>.meta.tar.gz` (encrypted when the git archive is). Issues, pull requests, releases and assets, wiki, labels, milestones, settings, branch protection, webhooks, deploy keys, collaborators, teams, Projects v2, Dependabot alerts, and Actions workflow names plus secret names and variable values. Git LFS objects are fetched into the mirror when `git-lfs` is installed. A 403 or 404 skips that category and records it in `manifest.json`. Older snapshots without metadata still restore.

@@ -307,6 +307,22 @@ describe('POST /api/archive/entries', () => {
     expect(res.body.entry.frequency).toBe('weekly');
   });
 
+  it('stores a per-entry token on a repo entry and masks it in the response', async () => {
+    const app = await getApp();
+    const res = await request(app).post('/api/archive/entries').send({
+      type: 'repo',
+      owner: 'acme',
+      repo: 'api',
+      token: 'github_pat_repo_scoped',
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.entry.token).toBe('***');
+    const calls = mockSaveArchiveConfig.mock.calls;
+    const saved = calls[calls.length - 1]?.[0];
+    const added = saved?.entries.find((e) => e.owner === 'acme' && e.repo === 'api');
+    expect(added?.token).toBe('github_pat_repo_scoped');
+  });
+
   it('creates an org entry with includeRepos=["*"] by default', async () => {
     const app = await getApp();
     const res = await request(app).post('/api/archive/entries').send({
