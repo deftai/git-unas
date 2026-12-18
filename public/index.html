@@ -378,6 +378,8 @@ Restore copies commits, branches, and tags only. Issues, pull requests, releases
     <input type="text" id="add-repo-owner" placeholder="username or org"></div>
     <div class="row"><label>Repo</label>
     <input type="text" id="add-repo-name" placeholder="repo-name"></div>
+    <div class="row"><label>Token</label>
+    <input type="password" id="add-repo-token" placeholder="optional — when the global token cannot read this repo" autocomplete="off"></div>
     <div class="row"><label>Frequency</label>
     <select id="add-repo-freq">
       <option value="">Default</option>
@@ -1301,13 +1303,14 @@ async function archAddRepo() {
   const frequency = document.getElementById('add-repo-freq').value || null;
   const retVal = document.getElementById('add-repo-retention').value;
   const retentionDays = retVal ? parseInt(retVal, 10) : null;
+  const token = document.getElementById('add-repo-token').value.trim();
   if (!owner || !repo) { msg('add-repo-msg', 'Owner and repo are required', false); return; }
   const r = await post('api/archive/entries', {
-    type: 'repo', owner, repo, frequency, retentionDays,
+    type: 'repo', owner, repo, frequency, retentionDays, token: token || undefined,
     metadataBackup: document.getElementById('add-repo-metadata').checked,
   });
   msg('add-repo-msg', r.ok ? `Added ${owner}/${repo}` : (r.data.error || 'Failed'), r.ok);
-  if (r.ok) { document.getElementById('add-repo-owner').value = ''; document.getElementById('add-repo-name').value = ''; }
+  if (r.ok) { document.getElementById('add-repo-owner').value = ''; document.getElementById('add-repo-name').value = ''; document.getElementById('add-repo-token').value = ''; }
 }
 
 async function archLoadOrgs() {
