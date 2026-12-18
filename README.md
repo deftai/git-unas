@@ -224,10 +224,10 @@ Enterprise org listing (`GET /enterprises/{enterprise}/organizations`) is not ca
 | Action | Fine-grained | Classic |
 |---|---|---|
 | Archive (git mirror) | Resource owner = that org. Repository: **Contents: read**, **Metadata: read**. | `repo` |
-| Archive (metadata) | Same owner. Repository **read**: Contents, Metadata, Issues, Pull requests, Administration (branch protection, settings, deploy keys), Webhooks, Actions, Dependabot alerts. Organization **read**: Projects, Members (teams). | `repo` covers the repository reads. Projects and team membership still need an org-scoped token that can read them. |
+| Archive (metadata) | Same owner. Repository **read**: Contents, Metadata, Issues, Pull requests, Discussions, Administration (branch protection, settings, deploy keys), Webhooks, Actions, Environments, Dependabot alerts. Organization **read**: Projects, Members (teams). | `repo` plus **`read:project`** for Projects. Without `read:project` the Projects category is recorded as skipped with GitHub's scope message. Team membership still needs an org-scoped token. |
 | List orgs | No extra org-admin scope. `/user/orgs` is enough. | authenticated user |
 | Restore git data | Resource owner = the target. **Contents: write**. **Administration: write** to set the default branch or unarchive. **Workflows: read and write** when the snapshot contains `.github/workflows` (this blocked a bswarm restore). | `repo`, plus the `workflow` scope when workflows are present |
-| Restore metadata | The write equivalents of the archive metadata permissions: Issues, Pull requests, Administration, Webhooks, Actions (variables), Projects. Collaborators and teams stay off unless you opt in. | `repo` |
+| Restore metadata | The write equivalents of the archive metadata permissions: Issues, Pull requests, Administration, Webhooks, Actions (variables), Environments, Projects. Collaborators and teams stay off unless you opt in. | `repo`, plus **`project`** to recreate Projects |
 | Create the target repo | **Administration: write** on the target owner, and the user must be allowed to create repositories there. | `repo` |
 
 `admin:org` and enterprise admin are not required and are not requested.
@@ -242,7 +242,7 @@ Restore pushes commits, branches (`refs/heads/*`), and tags (`refs/tags/*`), the
 
 Metadata is a sibling archive, `<owner>__<repo>.meta.tar.gz` (or `.unas` when encryption is on), next to the git tarball. A snapshot from before 1.4.0 has no metadata file. The Restore tab says so and restores git data only. Each category is best-effort on the way in and on the way out: a 403 or 404 is logged (tokens redacted) and recorded in `manifest.json` instead of failing the repository.
 
-After you pick a snapshot, the Restore tab lists the categories in that manifest. Collaborators and teams are unchecked. The restore order is: create the repository and push git refs, repository settings and topics, labels, milestones, wiki, releases and their assets, issues and pull requests in original number order, branch protection, inactive webhooks, deploy keys, collaborators and teams if you opted in, a best-effort Projects v2 project, then Actions variables.
+After you pick a snapshot, the Restore tab lists the categories in that manifest. Collaborators and teams are unchecked. The restore order is: create the repository and push git refs, repository settings and topics, labels, milestones, wiki, releases and their assets, issues and pull requests in original number order, branch protection, inactive webhooks, deploy keys, collaborators and teams if you opted in, Projects v2 (project, custom fields, Status options, items pointing at the issues and pull requests just restored, field values, archived and closed state), environments (protection rules, deployment branch policies, variables), then Actions variables.
 
 GitHub cannot restore these faithfully:
 
@@ -250,9 +250,11 @@ GitHub cannot restore these faithfully:
 - **Closed and merged pull requests.** They become closed issues, with the original head and base and a diff stat. An open pull request is recreated only when both branches exist after the git push. Otherwise it becomes an issue too.
 - **Issue and pull request numbers.** They line up when the target is empty, including closed placeholders for numbers that were deleted. If more than 500 numbers are missing, placeholders are skipped so a restore cannot create tens of thousands of issues. A target that already has issues keeps GitHub's own numbering.
 - **Webhook secrets.** GitHub never returns them. Restored hooks are created inactive until you enter the secret again.
-- **Actions secret values.** Only the names are stored. Actions variable values are restored.
+- **Actions and environment secret values.** Only the names are stored, and the restore report lists them. Actions and environment variable values are restored.
+- **Environment reviewers.** Team reviewer ids only exist in the original org. If GitHub rejects the reviewers, the environment is created without them and the report names them.
 - **Issue attachments.** Downloadable files are kept in the metadata archive. GitHub does not offer a way to reattach them, so the original links stay in the body.
-- **Projects v2 items.** The project title can be recreated. Fields, items, and status are stored and not imported.
+- **Projects v2 views.** GitHub has no API to create views. Their names, layouts, and filters are stored and listed in the restore report. Items that point at issues in other repositories are not added. A snapshot taken before 1.4.2 holds only project ids and restores no projects.
+- **Discussions.** Stored with categories, comments, replies, answers, and labels in `discussions.json`, and not recreated. Discussion numbers share the issue sequence, so each one becomes a closed placeholder issue that names it, and later issue numbers still match.
 - **Dependabot alerts.** GitHub regenerates them. They are not imported.
 - **Branch protection and rulesets.** The saved document is sent back. GitHub often rejects fields that were only in the export, and that category is then marked failed in the restore report.
 
@@ -360,6 +362,12 @@ npm test
 Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm64). The binary is a self-contained Node.js 22 executable — no Node.js installation required on the device.
 
 ## Changelog
+
+### v1.4.2
+- **Projects v2, in full** — every project linked to the repository is backed up with its custom fields (text, number, date, single- and multi-select, iteration), Status options, views, and every item with its issue, pull request, or draft and its field values. Restore recreates the project linked to the repository, its fields and Status options, adds the items, sets their values, and restores archived and closed state. Views are listed for manual recreation.
+- **Projects scope errors are reported** — GitHub answers a GraphQL query the token cannot serve with HTTP 200 and an error list. Projects used to record that as zero projects saved. It is now recorded as skipped with GitHub's message, which names `read:project`.
+- **Environments** — protection rules (wait timer, required reviewers, self-review), deployment branch policies, variables, and secret names are backed up and restored.
+- **Discussions** — backed up with categories, all comments, replies, answers, and labels. Not recreated. Their numbers become closed placeholder issues that name the discussion.
 
 ### v1.4.1
 - **Per-repo token** — the Add repo form takes an optional token, stored on the entry and used for that repo's git mirror and metadata. Use it for a repo in an org the global token cannot read.

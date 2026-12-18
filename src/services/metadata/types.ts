@@ -15,6 +15,8 @@ export const METADATA_CATEGORIES = [
   'projects',
   'dependabot',
   'actions',
+  'environments',
+  'discussions',
 ] as const;
 
 export type MetadataCategory = (typeof METADATA_CATEGORIES)[number];
