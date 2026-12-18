@@ -864,6 +864,20 @@ async function restoreOneProject(
     });
   }
 
+  if (project.public) {
+    // Separate write: an org that forbids public projects rejects this one
+    // change without blocking the rest of the project.
+    const madePublic = await write(async () => {
+      await ghGraphql(
+        token,
+        `mutation($id:ID!){ updateProjectV2(input:{projectId:$id,public:true}){ projectV2{ id } } }`,
+        { id: projectId },
+        sleep,
+      );
+    });
+    if (!madePublic) note(`${label}: was public, but could not be made public again.`);
+  }
+
   if (project.closed) {
     await write(async () => {
       await ghGraphql(

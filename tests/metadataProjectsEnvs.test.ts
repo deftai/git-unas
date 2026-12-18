@@ -245,7 +245,7 @@ describe('Projects restore', () => {
     shortDescription: 'Q1',
     readme: null,
     closed: true,
-    public: false,
+    public: true,
     url: '',
     owner: { type: 'Organization', login: 'acme' },
     fields: [
@@ -406,6 +406,13 @@ describe('Projects restore', () => {
       'updateProjectV2View',
       'createProjectV2StatusUpdate',
       'updateProjectV2',
+      'updateProjectV2',
+    ]);
+    const updates = mutations.filter((c) => c.query.includes('updateProjectV2(input'));
+    expect(updates.map((c) => c.query.match(/(public|closed):true/)?.[1])).toEqual([
+      undefined,
+      'public',
+      'closed',
     ]);
     const byName = (n: string) => mutations.filter((c) => c.query.includes(`${n}(`));
     expect(mutations[0].variables).toMatchObject({ ownerId: 'O', title: 'Roadmap' });

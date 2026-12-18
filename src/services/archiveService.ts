@@ -1211,6 +1211,19 @@ export function resolveOrgProjectsPath(baseDir: string, runDirInput: string): st
   } catch {
     throw new Error('Run directory is outside the archive base directory');
   }
+  // confineToDir does not follow a symlink at the run folder itself, so
+  // resolve it and check again before reading anything inside it.
+  let realRunDir: string;
+  try {
+    realRunDir = fs.realpathSync(runDir);
+  } catch {
+    throw new Error('Run directory not found');
+  }
+  const rel = path.relative(realpathDir(base), realRunDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Run directory is outside the archive base directory');
+  }
+  runDir = realRunDir;
   const name = findOrgProjectsFile(runDir);
   if (!name) throw new Error('This run has no org projects file');
   const file = path.join(runDir, name);
