@@ -454,17 +454,24 @@ describe('multi-org archive identity', () => {
     const gitUrls = freshSpawn.mock.calls
       .filter((call) => call[0] === 'git')
       .map((call) => (call[1] as string[]).join(' '));
+    // Each org's token is sent as a header for its own clone, and never
+    // appears in a URL, so it cannot end up in the mirror's config.
+    const header = (t: string) => Buffer.from(`x-access-token:${t}`).toString('base64');
     expect(
       gitUrls.some(
-        (line) => line.includes('token-deftai-aaaa') && line.includes('github.com/deftai/api.git'),
+        (line) =>
+          line.includes(header('token-deftai-aaaa')) &&
+          line.includes('https://github.com/deftai/api.git'),
       ),
     ).toBe(true);
     expect(
       gitUrls.some(
         (line) =>
-          line.includes('token-internal-bbbb') && line.includes('github.com/deft-internal/api.git'),
+          line.includes(header('token-internal-bbbb')) &&
+          line.includes('https://github.com/deft-internal/api.git'),
       ),
     ).toBe(true);
+    expect(gitUrls.join(' ')).not.toMatch(/token-(deftai-aaaa|internal-bbbb)/);
 
     const oldDeftai = path.join(tmpDir, 'deftai_2000-01-01_00-00-00');
     const oldInternal = path.join(tmpDir, 'deft-internal_2000-01-01_00-00-00');

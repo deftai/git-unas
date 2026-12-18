@@ -536,6 +536,49 @@ describe('Environments', () => {
   });
 });
 
+describe('Environments the token cannot fully read', () => {
+  it('records unreadable parts at backup and names them in the restore report', async () => {
+    mockFetch([
+      [
+        (c) => /\/environments\?/.test(c.url),
+        () => ({
+          environments: [
+            {
+              name: 'staging',
+              protection_rules: [],
+              deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+            },
+          ],
+        }),
+      ],
+      [(c) => c.url.includes('/deployment-branch-policies'), () => jsonResponse({}, 403)],
+      [(c) => c.url.includes('/staging/variables'), () => ({ variables: [] })],
+      [(c) => c.url.includes('/staging/secrets'), () => jsonResponse({}, 403)],
+    ]);
+    const envs = await backupEnvironments('t', '/repos/acme/api', noSleep);
+    expect(envs[0].unreadable).toEqual(['deployment branch policies', 'secret names']);
+
+    mockFetch([[() => true, () => ({})]]);
+    const notes: string[] = [];
+    await restoreEnvironments(
+      {
+        token: 't',
+        base: '/repos/acme/api',
+        sleep: noSleep,
+        write: async (fn) => {
+          await fn();
+          return true;
+        },
+        note: (n) => notes.push(n),
+      },
+      envs,
+    );
+    expect(notes.join(' ')).toMatch(
+      /staging: the backup token could not read deployment branch policies, secret names/,
+    );
+  });
+});
+
 describe('Discussions', () => {
   it('backs up discussions with every page of comments', async () => {
     mockFetch([

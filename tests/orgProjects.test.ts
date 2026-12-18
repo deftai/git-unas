@@ -350,6 +350,7 @@ describe('org projects restore', () => {
     expect(notes).toMatch(/not linked to acme\/gone/);
     expect(notes).toMatch(/1 item\(s\) not added: restored numbers do not match/);
     expect(notes).toMatch(/1 item\(s\) not added: repository newacme\/gone not found/);
+    expect(report.notes[0]).toMatch(/^Projects created: 1 of 1\./);
     expect(report.failed).toBe(0);
   });
 
@@ -363,5 +364,50 @@ describe('org projects restore', () => {
     });
     expect(calls).toHaveLength(0);
     expect(report.notes[0]).toMatch(/read:project/);
+  });
+});
+
+describe('large projects', () => {
+  it('follows later pages of a project connection instead of truncating it', async () => {
+    const calls = mockGraphql([
+      [
+        (c) => c.query.includes('organization(login:$owner)'),
+        () => ({
+          data: {
+            organization: {
+              projectsV2: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  projectNode('P1', 'acme', {
+                    repositories: {
+                      pageInfo: { hasNextPage: true, endCursor: 'r1' },
+                      nodes: [{ nameWithOwner: 'acme/a' }],
+                    },
+                  }),
+                ],
+              },
+            },
+          },
+        }),
+      ],
+      [
+        (c) => c.query.includes('repositories(first:100,after:$after)'),
+        () => ({
+          data: {
+            node: {
+              repositories: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ nameWithOwner: 'acme/b' }],
+              },
+            },
+          },
+        }),
+      ],
+      [(c) => c.query.includes('items(first:100'), emptyItems],
+    ]);
+    const [p] = await backupOrgProjects('t', 'acme', noSleep);
+    expect(p.linkedRepos).toEqual(['acme/a', 'acme/b']);
+    const follow = calls.find((c) => c.query.includes('repositories(first:100,after:$after)'));
+    expect(follow?.variables).toEqual({ id: 'P1', after: 'r1' });
   });
 });

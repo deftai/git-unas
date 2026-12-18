@@ -279,7 +279,7 @@ export async function restoreOrgProjects(options: {
       return false;
     }
   };
-  await restoreProjects(
+  const createdProjects = await restoreProjects(
     {
       token,
       ownerId,
@@ -290,6 +290,9 @@ export async function restoreOrgProjects(options: {
       note: (text) => report.notes.push(text),
     },
     file.projects,
+  );
+  report.notes.unshift(
+    `Projects created: ${createdProjects} of ${file.projects.length}. The created count below includes every successful write (fields, items, values, views).`,
   );
   report.notes.push(
     'Each project was recreated once under the target owner. Restore the repositories first so items can be matched by number and title.',

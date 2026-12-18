@@ -83,6 +83,7 @@ describe('POST /api/archive/restore/org-projects', () => {
       .post('/api/archive/restore/org-projects')
       .send({ runDir: 'acme_run', execute: true });
     expect(res.status).toBe(409);
+    expect(orgProjects.readOrgProjectsFile).not.toHaveBeenCalled();
     expect(orgProjects.restoreOrgProjects).not.toHaveBeenCalled();
     expect(endOp).not.toHaveBeenCalled();
   });

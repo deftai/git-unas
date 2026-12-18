@@ -165,17 +165,12 @@ export async function ghGraphql<T>(
       .map((e) => e.message || e.type || 'GraphQL error')
       .join('; ')
       .slice(0, 500);
-    const denied = errors.some((e) =>
-      ['INSUFFICIENT_SCOPES', 'FORBIDDEN', 'NOT_FOUND'].includes(String(e.type)),
-    );
-    if (denied) {
-      const scopes = errors.some((e) => e.type === 'INSUFFICIENT_SCOPES');
-      throw new GithubApiError(
-        '/graphql',
-        403,
-        scopes ? 'Insufficient scopes' : 'Forbidden',
-        message,
-      );
+    const types = new Set(errors.map((e) => String(e.type)));
+    if (types.has('INSUFFICIENT_SCOPES')) {
+      throw new GithubApiError('/graphql', 403, 'Insufficient scopes', message);
+    }
+    if (types.has('FORBIDDEN') || types.has('NOT_FOUND')) {
+      throw new GithubApiError('/graphql', 403, 'Forbidden', message);
     }
     throw new Error(`GitHub GraphQL error: ${message}`);
   }

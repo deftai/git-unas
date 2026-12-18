@@ -15,6 +15,8 @@ export interface SavedEnvironment {
   branchPolicies: { name: string; type: string }[];
   variables: { name: string; value: string }[];
   secretNames: string[];
+  /** Parts the token could not read at backup time (403 or 404), so the restore can say so. */
+  unreadable?: string[];
 }
 
 type Raw = Record<string, unknown>;
@@ -23,12 +25,17 @@ function rec(value: unknown): Raw {
   return value && typeof value === 'object' ? (value as Raw) : {};
 }
 
-async function optional<T>(load: () => Promise<T[]>): Promise<T[]> {
+async function optional<T>(
+  what: string,
+  unreadable: string[],
+  load: () => Promise<T[]>,
+): Promise<T[]> {
   try {
     return await load();
   } catch (err) {
-    if (isMissingAccess(err)) return [];
-    throw err;
+    if (!isMissingAccess(err)) throw err;
+    unreadable.push(what);
+    return [];
   }
 }
 
@@ -43,6 +50,7 @@ export async function backupEnvironments(
     const name = typeof env.name === 'string' ? env.name : '';
     if (!name) continue;
     const envBase = `${base}/environments/${encodeURIComponent(name)}`;
+    const unreadable: string[] = [];
     const rules = Array.isArray(env.protection_rules) ? env.protection_rules.map(rec) : [];
     let waitTimer = 0;
     let preventSelfReview = false;
@@ -69,7 +77,7 @@ export async function backupEnvironments(
       : null;
     const branchPolicies = policy?.custom_branch_policies
       ? (
-          await optional(() =>
+          await optional('deployment branch policies', unreadable, () =>
             ghListWrapped<Raw>(
               token,
               `${envBase}/deployment-branch-policies`,
@@ -80,10 +88,14 @@ export async function backupEnvironments(
         ).map((p) => ({ name: String(p.name || ''), type: String(p.type || 'branch') }))
       : [];
     const variables = (
-      await optional(() => ghListWrapped<Raw>(token, `${envBase}/variables`, 'variables', sleep))
+      await optional('variables', unreadable, () =>
+        ghListWrapped<Raw>(token, `${envBase}/variables`, 'variables', sleep),
+      )
     ).map((v) => ({ name: String(v.name || ''), value: String(v.value ?? '') }));
     const secretNames = (
-      await optional(() => ghListWrapped<Raw>(token, `${envBase}/secrets`, 'secrets', sleep))
+      await optional('secret names', unreadable, () =>
+        ghListWrapped<Raw>(token, `${envBase}/secrets`, 'secrets', sleep),
+      )
     ).map((s) => String(s.name || ''));
     saved.push({
       name,
@@ -94,6 +106,7 @@ export async function backupEnvironments(
       branchPolicies: branchPolicies.filter((p) => p.name),
       variables: variables.filter((v) => v.name),
       secretNames: secretNames.filter(Boolean),
+      ...(unreadable.length ? { unreadable } : {}),
     });
   }
   return saved;
@@ -155,6 +168,11 @@ export async function restoreEnvironments(
           sleep,
         );
       });
+    }
+    if (env.unreadable?.length) {
+      note(
+        `${env.name}: the backup token could not read ${env.unreadable.join(', ')}, so they were not restored. Check them by hand.`,
+      );
     }
     if (env.secretNames.length) {
       note(

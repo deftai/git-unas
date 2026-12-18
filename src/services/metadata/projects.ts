@@ -100,30 +100,67 @@ interface PageInfo {
 const FIELD_NAME = 'field{ ... on ProjectV2FieldCommon{ name } }';
 const COMMON_NAME = '... on ProjectV2FieldCommon{ name }';
 
+const REPO_SELECTION = 'nameWithOwner';
+const FIELD_SELECTION = `
+  __typename
+  ... on ProjectV2FieldCommon{ name dataType }
+  ... on ProjectV2SingleSelectField{ options{ name color description } }
+  ... on ProjectV2MultiSelectField{ isIssueField multiSelectOptions{ name color description } }
+  ... on ProjectV2IterationField{ configuration{
+    startDay duration
+    iterations{ title startDate duration }
+    completedIterations{ title startDate duration }
+  } }`;
+// A view shows at most every project field (GitHub allows 50), and sort and
+// group-by hold a handful, so the nested limits below cover a full view.
+const VIEW_SELECTION = `
+  number name layout filter
+  fields(first:100){ nodes{ ${COMMON_NAME} } }
+  sortByFields(first:50){ nodes{ direction ${FIELD_NAME} } }
+  groupByFields(first:50){ nodes{ ${COMMON_NAME} } }
+  verticalGroupByFields(first:50){ nodes{ ${COMMON_NAME} } }`;
+const STATUS_SELECTION = 'status body startDate targetDate createdAt creator{ login }';
+const PAGE = 'pageInfo{ hasNextPage endCursor }';
+
 const PROJECT_NODE = `
   id number title shortDescription readme closed public url
   owner{ __typename ... on Organization{ login } ... on User{ login } }
-  repositories(first:100){ nodes{ nameWithOwner } }
-  fields(first:100){ nodes{
-    __typename
-    ... on ProjectV2FieldCommon{ name dataType }
-    ... on ProjectV2SingleSelectField{ options{ name color description } }
-    ... on ProjectV2MultiSelectField{ isIssueField multiSelectOptions{ name color description } }
-    ... on ProjectV2IterationField{ configuration{
-      startDay duration
-      iterations{ title startDate duration }
-      completedIterations{ title startDate duration }
-    } }
-  } }
-  views(first:50){ nodes{
-    number name layout filter
-    fields(first:50){ nodes{ ${COMMON_NAME} } }
-    sortByFields(first:10){ nodes{ direction ${FIELD_NAME} } }
-    groupByFields(first:5){ nodes{ ${COMMON_NAME} } }
-    verticalGroupByFields(first:5){ nodes{ ${COMMON_NAME} } }
-  } }
-  statusUpdates(first:100){ nodes{ status body startDate targetDate createdAt creator{ login } } }
+  repositories(first:100){ ${PAGE} nodes{ ${REPO_SELECTION} } }
+  fields(first:100){ ${PAGE} nodes{ ${FIELD_SELECTION} } }
+  views(first:50){ ${PAGE} nodes{ ${VIEW_SELECTION} } }
+  statusUpdates(first:100){ ${PAGE} nodes{ ${STATUS_SELECTION} } }
 `;
+
+/** Follow-up pages of one project connection, for projects past the first page. */
+export function connectionPageQuery(connection: string, selection: string): string {
+  return `query($id:ID!,$after:String){ node(id:$id){ ... on ProjectV2{
+    ${connection}(first:100,after:$after){ ${PAGE} nodes{ ${selection} } }
+  } } }`;
+}
+
+async function allNodes(
+  token: string,
+  projectId: string,
+  connection: string,
+  selection: string,
+  first: unknown,
+  sleep?: SleepFn,
+): Promise<Raw[]> {
+  const nodes = nodesOf(first);
+  let info = rec(rec(first).pageInfo) as Partial<PageInfo>;
+  while (info.hasNextPage && info.endCursor) {
+    const data: { node?: Raw } = await ghGraphql(
+      token,
+      connectionPageQuery(connection, selection),
+      { id: projectId, after: info.endCursor },
+      sleep,
+    );
+    const page = rec(rec(data.node)[connection]);
+    nodes.push(...nodesOf(page));
+    info = rec(page.pageInfo) as Partial<PageInfo>;
+  }
+  return nodes;
+}
 
 export const PROJECTS_QUERY = `query($owner:String!,$name:String!,$after:String){
   repository(owner:$owner,name:$name){
@@ -302,6 +339,14 @@ async function projectOf(token: string, node: Raw, sleep?: SleepFn): Promise<Sav
   const id = str(node.id);
   if (!id) return null;
   const ownerRaw = rec(node.owner);
+  const more = (connection: string, selection: string) =>
+    allNodes(token, id, connection, selection, node[connection], sleep);
+  const [repositories, fields, views, statusUpdates] = [
+    await more('repositories', REPO_SELECTION),
+    await more('fields', FIELD_SELECTION),
+    await more('views', VIEW_SELECTION),
+    await more('statusUpdates', STATUS_SELECTION),
+  ];
   return {
     id,
     number: Number(node.number),
@@ -312,13 +357,9 @@ async function projectOf(token: string, node: Raw, sleep?: SleepFn): Promise<Sav
     public: node.public === true,
     url: str(node.url),
     owner: { type: str(ownerRaw.__typename), login: str(ownerRaw.login) },
-    linkedRepos: nodesOf(node.repositories)
-      .map((r) => str(r.nameWithOwner))
-      .filter(Boolean),
-    fields: nodesOf(node.fields)
-      .map(fieldOf)
-      .filter((f): f is SavedProjectField => f !== null),
-    views: nodesOf(node.views).map((v) => ({
+    linkedRepos: repositories.map((r) => str(r.nameWithOwner)).filter(Boolean),
+    fields: fields.map(fieldOf).filter((f): f is SavedProjectField => f !== null),
+    views: views.map((v) => ({
       number: Number(v.number),
       name: str(v.name),
       layout: str(v.layout),
@@ -330,7 +371,7 @@ async function projectOf(token: string, node: Raw, sleep?: SleepFn): Promise<Sav
       groupBy: namesOf(v.groupByFields),
       verticalGroupBy: namesOf(v.verticalGroupByFields),
     })),
-    statusUpdates: nodesOf(node.statusUpdates).map((s) => ({
+    statusUpdates: statusUpdates.map((s) => ({
       status: str(s.status) || null,
       body: str(s.body),
       startDate: str(s.startDate) || null,
@@ -836,13 +877,16 @@ async function restoreOneProject(
   return projectId;
 }
 
+/** Recreate each saved project. Returns how many projects were created. */
 export async function restoreProjects(
   ctx: ProjectRestoreContext,
   projects: SavedProject[],
-): Promise<void> {
+): Promise<number> {
+  let created = 0;
   for (const project of projects) {
-    await restoreOneProject(ctx, project);
+    if (await restoreOneProject(ctx, project)) created++;
   }
+  return created;
 }
 
 /** Node id of a user or organization login. */

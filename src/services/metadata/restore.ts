@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { redactSecrets } from '../redact';
+import { githubAuthArgs, githubAuthSecret, githubUrl } from '../gitAuth';
 import { ghJson, SleepFn, throttleWrite } from './githubClient';
 import { planNumberedRestore } from './restorePlan';
 import { NumberedBackupItem } from './types';
@@ -252,18 +253,18 @@ export async function restoreMetadata(options: {
       ensure(report, 'wiki').notes.push('No wiki was stored with this snapshot');
     } else {
       await write('wiki', async () => {
-        const remote = `https://x-access-token:${token}@github.com/${owner}/${repo}.wiki.git`;
         await runGit(
           [
+            ...githubAuthArgs(token),
             '-C',
             wikiDir,
             'push',
             '--',
-            remote,
+            githubUrl(owner, repo, '.wiki.git'),
             'refs/heads/*:refs/heads/*',
             'refs/tags/*:refs/tags/*',
           ],
-          [token],
+          [token, githubAuthSecret(token)],
         );
       });
     }

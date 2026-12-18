@@ -5,6 +5,7 @@ import { spawn } from 'child_process';
 import { GithubApiError } from '../githubService';
 import { redactSecrets } from '../redact';
 import { encryptFile } from '../encryptService';
+import { githubAuthArgs, githubAuthSecret, githubUrl } from '../gitAuth';
 import { ghJson, ghListAll, ghListWrapped, isMissingAccess } from './githubClient';
 import { CategoryResult, MetadataCategory, MetadataManifest, enabledCategories } from './types';
 import { backupProjects } from './projects';
@@ -397,9 +398,19 @@ export async function captureRepoMetadata(options: {
 
   await captureCategory(categories, 'wiki', enabled, async () => {
     const wikiDir = path.join(destDir, 'wiki.git');
-    const remote = `https://x-access-token:${token}@github.com/${owner}/${repo}.wiki.git`;
     try {
-      await run('git', ['clone', '--mirror', '--', remote, wikiDir], [token]);
+      await run(
+        'git',
+        [
+          ...githubAuthArgs(token),
+          'clone',
+          '--mirror',
+          '--',
+          githubUrl(owner, repo, '.wiki.git'),
+          wikiDir,
+        ],
+        [token, githubAuthSecret(token)],
+      );
       return ok(1);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

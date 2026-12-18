@@ -571,6 +571,15 @@ archiveRouter.post('/restore/org-projects', async (req: Request, res: Response) 
   let locked = false;
   let token = '';
   try {
+    // Take the lock before any work, so a request made during another
+    // archive or restore is turned away without reading or decrypting.
+    if (execute) {
+      if (!tryBeginOperation('restore')) {
+        res.status(409).json({ error: 'An archive or restore is already running' });
+        return;
+      }
+      locked = true;
+    }
     const runDir = typeof body['runDir'] === 'string' ? body['runDir'] : '';
     const file = await readOrgProjectsFile(
       resolveOrgProjectsPath(config.baseDir, runDir),
@@ -589,11 +598,6 @@ archiveRouter.post('/restore/org-projects', async (req: Request, res: Response) 
       res.json({ preview: await previewOrgProjectsRestore({ token, file, targetOwner }) });
       return;
     }
-    if (!tryBeginOperation('restore')) {
-      res.status(409).json({ error: 'An archive or restore is already running' });
-      return;
-    }
-    locked = true;
     const report = await restoreOrgProjects({ token, file, targetOwner });
     res.json({ report });
   } catch (err) {

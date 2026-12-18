@@ -8,6 +8,7 @@ import { listOrgRepos } from './githubService';
 import { encryptFile } from './encryptService';
 import { notifyRun } from './notifyService';
 import { redactSecrets } from './redact';
+import { githubAuthArgs, githubAuthSecret, githubUrl } from './gitAuth';
 import { writeMetadataArchive, LfsResult } from './metadata/backup';
 import { findOrgProjectsFile, writeOrgProjectsFile } from './metadata/orgProjects';
 
@@ -450,9 +451,17 @@ export async function archiveRepo(
   const cloneDir = path.join(tmpDir, `${repo}.git`);
 
   try {
-    const repoUrl = `https://x-access-token:${config.githubToken}@github.com/${owner}/${repo}.git`;
-    await runCommand('git', ['clone', '--mirror', '--', repoUrl, cloneDir]);
-    await fetchLfsIntoMirror(cloneDir);
+    // Token travels as a one-command header, never in the URL, so the
+    // mirror's config (and therefore the archive) does not contain it.
+    await runCommand('git', [
+      ...githubAuthArgs(config.githubToken),
+      'clone',
+      '--mirror',
+      '--',
+      githubUrl(owner, repo),
+      cloneDir,
+    ]);
+    await fetchLfsIntoMirror(cloneDir, config.githubToken);
 
     const tarName = `${owner}__${repo}.tar.gz`;
     const tarPath = path.join(destDir, tarName);
@@ -471,6 +480,7 @@ export async function archiveRepo(
     const message = err instanceof Error ? err.message : String(err);
     const redacted = redactSecrets(message, [
       config.githubToken,
+      config.githubToken ? githubAuthSecret(config.githubToken) : '',
       config.restoreToken,
       config.passphrase,
     ]);
@@ -486,7 +496,7 @@ let lastLfs: LfsResult = { status: 'skipped', reason: 'not run' };
  * Pull Git LFS objects into the mirror before it is tarred. A missing git-lfs
  * binary, or a repo that does not use LFS, is recorded and does not fail the archive.
  */
-async function fetchLfsIntoMirror(cloneDir: string): Promise<void> {
+async function fetchLfsIntoMirror(cloneDir: string, token: string): Promise<void> {
   if (process.env.GIT_UNAS_SKIP_METADATA === '1') {
     lastLfs = { status: 'skipped', reason: 'metadata backup disabled for this process' };
     return;
@@ -498,7 +508,7 @@ async function fetchLfsIntoMirror(cloneDir: string): Promise<void> {
     return;
   }
   try {
-    await runCommand('git', ['-C', cloneDir, 'lfs', 'fetch', '--all']);
+    await runCommand('git', [...githubAuthArgs(token), '-C', cloneDir, 'lfs', 'fetch', '--all']);
     lastLfs = { status: 'ok' };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -634,7 +644,11 @@ async function archiveOrgEntryBody(
   if (cacheChanged) saveArchiveCache(cache);
 
   // Org projects are saved once per run, not once per linked repository.
-  if (entry.metadataBackup !== false && entry.metadataCategories?.projects !== false) {
+  if (
+    process.env.GIT_UNAS_SKIP_METADATA !== '1' &&
+    entry.metadataBackup !== false &&
+    entry.metadataCategories?.projects !== false
+  ) {
     try {
       const saved = await writeOrgProjectsFile({
         token,
