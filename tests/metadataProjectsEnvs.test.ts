@@ -113,7 +113,7 @@ describe('Projects backup', () => {
   it('pages through projects and items and keeps content and field values', async () => {
     mockFetch([
       [
-        (c) => c.query.includes('projectsV2(first:20'),
+        (c) => c.query.includes('repository(owner:$owner,name:$name){\n    projectsV2'),
         () => ({
           data: {
             repository: {
@@ -257,7 +257,39 @@ describe('Projects restore', () => {
       },
       { name: 'Points', dataType: 'NUMBER' },
     ],
-    views: [{ number: 1, name: 'Board', layout: 'BOARD_LAYOUT', filter: 'is:open' }],
+    linkedRepos: ['acme/api'],
+    statusUpdates: [
+      {
+        status: 'ON_TRACK',
+        body: 'Going well',
+        startDate: '2025-01-01',
+        targetDate: null,
+        createdAt: '2025-01-02T00:00:00Z',
+        author: 'ada',
+      },
+    ],
+    views: [
+      {
+        number: 1,
+        name: 'Board',
+        layout: 'BOARD_LAYOUT',
+        filter: 'is:open',
+        visibleFields: ['Title', 'Points'],
+        sortBy: ['Points DESC'],
+        groupBy: [],
+        verticalGroupBy: ['Status'],
+      },
+      {
+        number: 2,
+        name: 'Table',
+        layout: 'TABLE_LAYOUT',
+        filter: 'label:bug',
+        visibleFields: ['Title'],
+        sortBy: [],
+        groupBy: [],
+        verticalGroupBy: [],
+      },
+    ],
     items: [
       {
         type: 'ISSUE',
@@ -315,6 +347,7 @@ describe('Projects restore', () => {
                   { id: 'FP', name: 'Points', dataType: 'NUMBER' },
                 ],
               },
+              views: { nodes: [{ id: 'V-default', name: 'View 1' }] },
             },
           },
         }),
@@ -322,6 +355,10 @@ describe('Projects restore', () => {
       [
         (c) => c.query.includes('addProjectV2ItemById'),
         () => ({ data: { addProjectV2ItemById: { item: { id: 'I7' } } } }),
+      ],
+      [
+        (c) => c.query.includes('createProjectV2View'),
+        () => ({ data: { createProjectV2View: { projectV2View: { id: 'V2' } } } }),
       ],
       [
         (c) => c.query.includes('addProjectV2DraftIssue'),
@@ -334,10 +371,12 @@ describe('Projects restore', () => {
     await restoreProjects(
       {
         token: 't',
-        owner: 'acme',
-        repo: 'api-restored',
-        sourceRepo: 'acme/api',
-        nodeIdByNumber: new Map([[7, 'NODE7']]),
+        ownerId: 'O',
+        repositoryId: async (r) => (r === 'acme/api' ? 'R' : null),
+        resolveContent: async (c) =>
+          c.repo === 'acme/api' && c.number === 7
+            ? { id: 'NODE7' }
+            : { skip: 'it belongs to another repository' },
         sleep: noSleep,
         write: async (fn) => {
           writes++;
@@ -354,6 +393,7 @@ describe('Projects restore', () => {
     );
     expect(names).toEqual([
       'createProjectV2',
+      'linkProjectV2ToRepository',
       'updateProjectV2',
       'createProjectV2Field',
       'addProjectV2ItemById',
@@ -361,20 +401,41 @@ describe('Projects restore', () => {
       'updateProjectV2ItemFieldValue',
       'addProjectV2DraftIssue',
       'archiveProjectV2Item',
+      'updateProjectV2View',
+      'createProjectV2View',
+      'updateProjectV2View',
+      'createProjectV2StatusUpdate',
       'updateProjectV2',
     ]);
-    expect(mutations[0].variables).toMatchObject({
-      ownerId: 'O',
-      repositoryId: 'R',
-      title: 'Roadmap',
+    const byName = (n: string) => mutations.filter((c) => c.query.includes(`${n}(`));
+    expect(mutations[0].variables).toMatchObject({ ownerId: 'O', title: 'Roadmap' });
+    expect(mutations[1].variables).toEqual({ p: 'NP', r: 'R' });
+    expect(mutations[3].variables.input).toMatchObject({ name: 'Points', dataType: 'NUMBER' });
+    expect(mutations[4].variables).toMatchObject({ c: 'NODE7' });
+    expect(mutations[5].variables.v).toEqual({ singleSelectOptionId: 'opt-todo' });
+    expect(mutations[6].variables.v).toEqual({ number: 5 });
+    // The first saved view takes over GitHub's default view.
+    expect(mutations[9].variables).toMatchObject({
+      v: 'V-default',
+      n: 'Board',
+      l: 'BOARD_LAYOUT',
+      f: 'is:open',
+      c: { visibleFieldIds: ['FT', 'FP'] },
     });
-    expect(mutations[2].variables.input).toMatchObject({ name: 'Points', dataType: 'NUMBER' });
-    expect(mutations[3].variables).toMatchObject({ c: 'NODE7' });
-    expect(mutations[4].variables.v).toEqual({ singleSelectOptionId: 'opt-todo' });
-    expect(mutations[5].variables.v).toEqual({ number: 5 });
+    expect(byName('createProjectV2View')[0].variables).toMatchObject({
+      n: 'Table',
+      l: 'TABLE_LAYOUT',
+      c: { visibleFieldIds: ['FT'] },
+    });
+    expect(mutations[11].variables).toEqual({ v: 'V2', f: 'label:bug' });
+    expect(byName('createProjectV2StatusUpdate')[0].variables).toMatchObject({
+      s: 'ON_TRACK',
+      sd: '2025-01-01',
+      b: expect.stringMatching(/Originally by @ada[\s\S]*Going well/),
+    });
     expect(writes).toBe(mutations.length);
-    expect(notes.join(' ')).toMatch(/1 item\(s\) from other repositories/);
-    expect(notes.join(' ')).toMatch(/Board \(board, filter "is:open"\)/);
+    expect(notes.join(' ')).toMatch(/1 item\(s\) not added: it belongs to another repository/);
+    expect(notes.join(' ')).toMatch(/Board \(board: sort Points DESC; columns by Status\)/);
   });
 });
 
@@ -604,6 +665,8 @@ describe('restoreMetadata with projects', () => {
       owner: { type: 'Organization', login: 'acme' },
       fields: [],
       views: [],
+      linkedRepos: [],
+      statusUpdates: [],
       items: [
         {
           type: 'ISSUE',
@@ -620,8 +683,12 @@ describe('restoreMetadata with projects', () => {
         () => ({ number: 1, id: 10, node_id: 'NODE-1' }),
       ],
       [
-        (c) => c.query.includes('{ id owner{ id } }'),
-        () => ({ data: { repository: { id: 'R', owner: { id: 'O' } } } }),
+        (c) => c.query.includes('repositoryOwner('),
+        () => ({ data: { repositoryOwner: { id: 'O' } } }),
+      ],
+      [
+        (c) => c.query.includes('repository(owner:$o,name:$n){ id }'),
+        () => ({ data: { repository: { id: 'R' } } }),
       ],
       [
         (c) => c.query.includes('createProjectV2('),
@@ -678,8 +745,12 @@ describe('Projects multi-select fields', () => {
   it('recreates a multi-select field and its values, and leaves org issue fields alone', async () => {
     const calls = mockFetch([
       [
-        (c) => c.query.includes('{ id owner{ id } }'),
-        () => ({ data: { repository: { id: 'R', owner: { id: 'O' } } } }),
+        (c) => c.query.includes('repositoryOwner('),
+        () => ({ data: { repositoryOwner: { id: 'O' } } }),
+      ],
+      [
+        (c) => c.query.includes('repository(owner:$o,name:$n){ id }'),
+        () => ({ data: { repository: { id: 'R' } } }),
       ],
       [
         (c) => c.query.includes('createProjectV2('),
@@ -724,10 +795,9 @@ describe('Projects multi-select fields', () => {
     await restoreProjects(
       {
         token: 't',
-        owner: 'acme',
-        repo: 'api',
-        sourceRepo: 'acme/api',
-        nodeIdByNumber: new Map(),
+        ownerId: 'O',
+        repositoryId: async () => null,
+        resolveContent: async () => ({ skip: 'none' }),
         sleep: noSleep,
         write: async (fn) => {
           await fn();
@@ -758,6 +828,8 @@ describe('Projects multi-select fields', () => {
             { name: 'Severity', dataType: 'MULTI_SELECT', issueField: true, options: [] },
           ],
           views: [],
+          linkedRepos: [],
+          statusUpdates: [],
           items: [
             {
               type: 'DRAFT_ISSUE',

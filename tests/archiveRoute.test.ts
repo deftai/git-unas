@@ -540,7 +540,13 @@ describe('POST /api/archive/entries token masking', () => {
 describe('restore routes', () => {
   it('lists snapshots', async () => {
     mockListSnapshots.mockReturnValueOnce([
-      { runName: 'deftai_2026-12-01_02-00-00', runDir: '/arc/x', archivedAt: null, repos: [] },
+      {
+        runName: 'deftai_2026-12-01_02-00-00',
+        runDir: '/arc/x',
+        archivedAt: null,
+        repos: [],
+        orgProjects: null,
+      },
     ]);
     const app = await getApp();
     const res = await request(app).get('/api/archive/snapshots');

@@ -5,7 +5,7 @@ import { redactSecrets } from '../redact';
 import { ghJson, SleepFn, throttleWrite } from './githubClient';
 import { planNumberedRestore } from './restorePlan';
 import { NumberedBackupItem } from './types';
-import { restoreProjects, SavedProject } from './projects';
+import { ownerNodeId, repositoryIdLookup, restoreProjects, SavedProject } from './projects';
 import { restoreEnvironments, SavedEnvironment } from './environments';
 import { SavedDiscussions } from './discussions';
 
@@ -566,13 +566,26 @@ export async function restoreMetadata(options: {
         );
       }
       try {
+        const ownerId = await ownerNodeId(token, owner, sleep);
+        if (!ownerId) throw new Error(`Owner ${owner} was not found for Projects v2`);
+        const repoId = repositoryIdLookup(token, sleep);
+        const target = `${owner}/${repo}`;
         await restoreProjects(
           {
             token,
-            owner,
-            repo,
-            sourceRepo,
-            nodeIdByNumber,
+            ownerId,
+            repositoryId: (saved) => repoId(saved.toLowerCase() === sourceRepo ? target : saved),
+            resolveContent: async (content) => {
+              if (content.repo.toLowerCase() !== sourceRepo) {
+                return {
+                  skip: 'it belongs to another repository (org projects are restored from the org run)',
+                };
+              }
+              const id = nodeIdByNumber.get(content.number);
+              return id
+                ? { id }
+                : { skip: 'no restored issue or pull request for it (not selected or failed)' };
+            },
             sleep,
             write: (fn) => write('projects', fn),
             note: (text) => ensure(report, 'projects').notes.push(text),
@@ -584,7 +597,7 @@ export async function restoreMetadata(options: {
         ensure(report, 'projects').notes.push(noteOf(err));
       }
       ensure(report, 'projects').notes.push(
-        'Projects are recreated under the repository owner and linked to the repository. A classic token needs the project scope.',
+        'Projects are recreated under the repository owner and linked to the repository. A classic token needs the project scope. Organization-wide projects are restored separately from the org run.',
       );
     }
   }

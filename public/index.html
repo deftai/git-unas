@@ -515,6 +515,21 @@ Restore copies commits, branches, and tags only. Issues, pull requests, releases
   <pre id="restore-meta-report" style="display:none;white-space:pre-wrap"></pre>
   <div class="msg" id="restore-msg"></div>
   <div style="margin-top:14px;border-top:1px solid #2a3140;padding-top:10px">
+    <div style="font-size:11px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px">Organization projects</div>
+    <p style="font-size:11px;color:#7a8190;margin:0 0 6px 0">
+    Org runs save every project the org owns once. Restore the org's repositories first, then recreate its projects here. Items are matched by repository name and issue number, and checked by title.
+    The token needs the <code>project</code> scope (fine-grained: Organization → Projects, read and write). The passphrase and token fields above are used.</p>
+    <div class="row"><label>Org run</label>
+    <select id="orgproj-run"></select></div>
+    <div class="row"><label>Target owner</label>
+    <input type="text" id="orgproj-owner" placeholder="blank restores into the org it came from" autocomplete="off"></div>
+    <div class="row"><label></label>
+      <button onclick="orgProjectsPreview()">Preview</button>
+      <button onclick="orgProjectsRestore()" style="margin-left:6px">Restore projects</button></div>
+    <pre id="orgproj-out" style="display:none;white-space:pre-wrap"></pre>
+    <div class="msg" id="orgproj-msg"></div>
+  </div>
+  <div style="margin-top:14px;border-top:1px solid #2a3140;padding-top:10px">
     <div style="font-size:11px;color:#9aa0a6;text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px">Restore targets</div>
     <p style="font-size:11px;color:#7a8190;margin:0 0 6px 0">
     Add an org here to restore a repo into it — for example a deftai archive into deft-internal.
@@ -1505,6 +1520,7 @@ async function loadRestoreSnapshots() {
         : '<option value="">No snapshots</option>';
     }
     _restoreByRepo = byRepo;
+    renderOrgProjectRuns();
     if (keys.length) restoreSelectRepo();
   } catch {
     msg('restore-msg', 'Could not list snapshots', false);
@@ -1512,6 +1528,62 @@ async function loadRestoreSnapshots() {
 }
 
 let _restoreByRepo = new Map();
+
+function renderOrgProjectRuns() {
+  const sel = document.getElementById('orgproj-run');
+  if (!sel) return;
+  const runs = _restoreRuns.filter(run => run.orgProjects);
+  sel.innerHTML = runs.length
+    ? runs.map(run => `<option value="${escHtml(run.runDir)}">${escHtml(run.runName)} — ${escHtml(run.orgProjects)}</option>`).join('')
+    : '<option value="">No org runs with projects yet</option>';
+}
+
+function orgProjectsBody(execute) {
+  return {
+    runDir: document.getElementById('orgproj-run').value,
+    targetOwner: document.getElementById('orgproj-owner').value.trim(),
+    passphrase: document.getElementById('restore-passphrase').value,
+    token: document.getElementById('restore-token').value,
+    execute,
+  };
+}
+
+function showOrgProjects(text) {
+  const out = document.getElementById('orgproj-out');
+  out.style.display = 'block';
+  out.textContent = text;
+}
+
+async function orgProjectsPreview() {
+  const body = orgProjectsBody(false);
+  if (!body.runDir) { msg('orgproj-msg', 'Choose an org run', false); return; }
+  msg('orgproj-msg', 'Reading the projects file…', true);
+  const r = await post('api/archive/restore/org-projects', body);
+  if (!r.ok) { msg('orgproj-msg', (r.data && r.data.error) || 'Preview failed', false); return; }
+  const p = r.data.preview;
+  const lines = [`${p.owner} → ${p.targetOwner}, saved ${p.timestamp}`];
+  if (p.status !== 'ok') lines.push(`Not saved at backup time: ${p.reason || 'skipped'}`);
+  p.projects.forEach(proj => lines.push(
+    `• ${proj.title}${proj.closed ? ' (closed)' : ''}: ${proj.items} items (${proj.drafts} drafts), ${proj.fields} fields, ${proj.views} views, ${proj.statusUpdates} status updates`));
+  const missing = p.repositories.filter(x => !x.exists).map(x => x.name);
+  lines.push(`Repositories referenced: ${p.repositories.length}, missing in the target: ${missing.length}`);
+  if (missing.length) lines.push('Missing (restore these first or their items are skipped): ' + missing.join(', '));
+  showOrgProjects(lines.join('\n'));
+  msg('orgproj-msg', `${p.projects.length} project(s) in this run`, p.status === 'ok');
+}
+
+async function orgProjectsRestore() {
+  const body = orgProjectsBody(true);
+  if (!body.runDir) { msg('orgproj-msg', 'Choose an org run', false); return; }
+  const owner = body.targetOwner || 'the original org';
+  if (!confirm(`Recreate every project from this run in ${owner}? Running it twice creates duplicates.`)) return;
+  msg('orgproj-msg', 'Restoring projects… this can take several minutes', true);
+  const r = await post('api/archive/restore/org-projects', body);
+  if (!r.ok) { msg('orgproj-msg', (r.data && r.data.error) || 'Restore failed', false); return; }
+  const rep = r.data.report;
+  showOrgProjects([`created ${rep.created}, skipped ${rep.skipped}, failed ${rep.failed}`, ...rep.notes].join('\n'));
+  msg('orgproj-msg', rep.failed ? 'Finished with failures' : 'Projects restored', !rep.failed);
+}
 
 function restoreSelectRepo() {
   const key = document.getElementById('restore-repo').value;

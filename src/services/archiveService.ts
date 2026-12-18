@@ -9,6 +9,7 @@ import { encryptFile } from './encryptService';
 import { notifyRun } from './notifyService';
 import { redactSecrets } from './redact';
 import { writeMetadataArchive, LfsResult } from './metadata/backup';
+import { findOrgProjectsFile, writeOrgProjectsFile } from './metadata/orgProjects';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -523,6 +524,7 @@ async function backupMetadataFor(
     lfs,
     encrypt: config.encrypt,
     passphrase: config.passphrase,
+    skipProjectsOwnedBy: entry.type === 'org' ? entry.owner : undefined,
   });
 }
 
@@ -630,6 +632,36 @@ async function archiveOrgEntryBody(
   }
 
   if (cacheChanged) saveArchiveCache(cache);
+
+  // Org projects are saved once per run, not once per linked repository.
+  if (entry.metadataBackup !== false && entry.metadataCategories?.projects !== false) {
+    try {
+      const saved = await writeOrgProjectsFile({
+        token,
+        owner: entry.owner,
+        runDir,
+        encrypt: config.encrypt,
+        passphrase: config.passphrase,
+      });
+      if (saved.status !== 'ok') {
+        results.push({
+          repo: '(org projects)',
+          status: 'error',
+          message: saved.reason || 'org projects were not saved',
+        });
+      }
+    } catch (err) {
+      logFailure(`org projects ${entry.owner}`, err, [token, config.passphrase]);
+      results.push({
+        repo: '(org projects)',
+        status: 'error',
+        message: redactSecrets(err instanceof Error ? err.message : String(err), [
+          token,
+          config.passphrase,
+        ]),
+      });
+    }
+  }
 
   const errorRepos = results.filter((r) => r.status === 'error').map((r) => r.repo);
   completeProgress(runDir, errorRepos);
@@ -965,6 +997,8 @@ export interface SnapshotRun {
   runDir: string;
   archivedAt: string | null;
   repos: SnapshotFile[];
+  /** Filename of the org projects file in this run, when the run is an org run that saved one. */
+  orgProjects: string | null;
 }
 
 /**
@@ -1102,6 +1136,7 @@ export function listSnapshots(baseDir: string): SnapshotRun[] {
       runDir,
       archivedAt: dated ? dated.toISOString() : null,
       repos,
+      orgProjects: findOrgProjectsFile(runDir),
     });
   }
   runs.sort((a, b) => runDirSortKey(b.runName) - runDirSortKey(a.runName));
@@ -1147,6 +1182,26 @@ export function resolveSnapshot(
     throw new Error('Snapshot symlink is broken or points outside the archive base directory');
   }
   return described;
+}
+
+/** Path of the org projects file in a run folder, confined to the archive base directory. */
+export function resolveOrgProjectsPath(baseDir: string, runDirInput: string): string {
+  if (!baseDir) throw new Error('Archive base dir is not configured');
+  const base = path.resolve(baseDir);
+  let runDir: string;
+  try {
+    runDir = confineToDir(
+      base,
+      path.isAbsolute(runDirInput) ? runDirInput : path.resolve(base, runDirInput),
+    );
+  } catch {
+    throw new Error('Run directory is outside the archive base directory');
+  }
+  const name = findOrgProjectsFile(runDir);
+  if (!name) throw new Error('This run has no org projects file');
+  const file = path.join(runDir, name);
+  if (fs.lstatSync(file).isSymbolicLink()) throw new Error('The org projects file is a symlink');
+  return file;
 }
 
 // ---------------------------------------------------------------------------

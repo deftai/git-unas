@@ -19,6 +19,10 @@ import {
   type ArchiveEntry,
   type ArchiveConfig,
   type Frequency,
+  resolveOrgProjectsPath,
+  tryBeginOperation,
+  endOperation,
+  resolveRestoreToken,
 } from '../services/archiveService';
 import {
   listVisibleOrgs,
@@ -35,6 +39,11 @@ import {
 import { redactSecrets } from '../services/redact';
 import { METADATA_CATEGORIES } from '../services/metadata/types';
 import { metadataSibling, readMetadataManifest } from '../services/metadata/files';
+import {
+  previewOrgProjectsRestore,
+  readOrgProjectsFile,
+  restoreOrgProjects,
+} from '../services/metadata/orgProjects';
 
 export const archiveRouter = Router();
 
@@ -542,6 +551,55 @@ archiveRouter.post('/restore/metadata', async (req: Request, res: Response) => {
         typeof body['passphrase'] === 'string' ? body['passphrase'] : undefined,
       ),
     });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/archive/restore/org-projects
+// Body: { runDir, targetOwner, token?, passphrase?, execute? }
+// Without execute it previews: projects in the file and which target
+// repositories exist. With execute it recreates every org project once.
+// Restore the org's repositories first so items can be matched.
+// ---------------------------------------------------------------------------
+archiveRouter.post('/restore/org-projects', async (req: Request, res: Response) => {
+  const config = loadArchiveConfig();
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const typedPass = typeof body['passphrase'] === 'string' ? body['passphrase'] : '';
+  const passphrase = typedPass && typedPass !== '***' ? typedPass : config.passphrase;
+  const explicit = typeof body['token'] === 'string' ? body['token'] : undefined;
+  const execute = body['execute'] === true;
+  let locked = false;
+  let token = '';
+  try {
+    const runDir = typeof body['runDir'] === 'string' ? body['runDir'] : '';
+    const file = await readOrgProjectsFile(
+      resolveOrgProjectsPath(config.baseDir, runDir),
+      passphrase,
+    );
+    const targetOwner =
+      typeof body['targetOwner'] === 'string' && body['targetOwner'].trim()
+        ? body['targetOwner'].trim()
+        : file.owner;
+    token = resolveRestoreToken(config, targetOwner, explicit).token;
+    if (!token) {
+      res.status(400).json({ error: 'No token is available for that owner' });
+      return;
+    }
+    if (!execute) {
+      res.json({ preview: await previewOrgProjectsRestore({ token, file, targetOwner }) });
+      return;
+    }
+    if (!tryBeginOperation('restore')) {
+      res.status(409).json({ error: 'An archive or restore is already running' });
+      return;
+    }
+    locked = true;
+    const report = await restoreOrgProjects({ token, file, targetOwner });
+    res.json({ report });
+  } catch (err) {
+    res.status(400).json({ error: publicError(err, config, explicit ?? token) });
+  } finally {
+    if (locked) endOperation();
   }
 });
 

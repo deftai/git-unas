@@ -137,6 +137,8 @@ export async function captureRepoMetadata(options: {
   destDir: string;
   enabled?: Record<string, boolean> | null;
   lfs?: LfsResult;
+  /** Leave out projects this owner holds. Org runs save them once in the org projects file. */
+  skipProjectsOwnedBy?: string;
 }): Promise<MetadataManifest> {
   const { token, owner, repo, destDir } = options;
   const enabled = enabledCategories(options.enabled);
@@ -329,7 +331,13 @@ export async function captureRepoMetadata(options: {
   });
 
   await captureCategory(categories, 'projects', enabled, async () => {
-    const projects = await backupProjects(token, owner, repo);
+    const projects = await backupProjects(
+      token,
+      owner,
+      repo,
+      undefined,
+      options.skipProjectsOwnedBy,
+    );
     writeJson(destDir, 'projects.json', projects);
     return ok(projects.length);
   });
@@ -428,6 +436,7 @@ export async function writeMetadataArchive(options: {
   lfs?: LfsResult;
   encrypt?: boolean;
   passphrase?: string;
+  skipProjectsOwnedBy?: string;
 }): Promise<string | null> {
   if (process.env.GIT_UNAS_SKIP_METADATA === '1') return null;
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-meta-'));
@@ -440,6 +449,7 @@ export async function writeMetadataArchive(options: {
       destDir: work,
       enabled: options.enabled,
       lfs: options.lfs,
+      skipProjectsOwnedBy: options.skipProjectsOwnedBy,
     });
     const tarName = `${options.owner}__${options.repo}.meta.tar.gz`;
     const tarPath = path.join(options.runDir, tarName);

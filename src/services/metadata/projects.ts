@@ -1,16 +1,26 @@
 import { ghGraphql, SleepFn } from './githubClient';
 
 /**
- * Projects (v2) linked to a repository.
+ * Projects (v2).
  *
- * Backup reads every linked project with its custom fields, views, and every
- * item with its content reference and field values. Restore recreates the
- * project, links it to the repository, recreates custom fields and the Status
- * options, adds items, sets their field values, archives archived items, and
- * closes closed projects. GitHub has no API to create views, so views are
- * stored and reported, not recreated.
+ * Two scopes share this code:
+ * - per repository: projects linked to one repository (`repository.projectsV2`),
+ *   used for single-repo entries and for user-owned projects in org runs;
+ * - per organization: every project the org owns (`organization.projectsV2`),
+ *   linked or not, written once per org run (see orgProjects.ts).
+ *
+ * Backup keeps each project's custom fields, Status options, views (layout,
+ * filter, visible fields, and the sort and group-by names GitHub reports),
+ * status updates, linked repositories, and every item with its content
+ * reference and field values.
+ *
+ * Restore recreates the project, links repositories, recreates custom fields
+ * and Status options, adds items through a caller-supplied resolver, sets
+ * field values, archives archived items, recreates views and status updates,
+ * and closes closed projects.
  *
  * A classic token needs `read:project` to back up and `project` to restore.
+ * A fine-grained token needs Organization → Projects (read / write).
  */
 
 export interface SavedProjectField {
@@ -44,6 +54,26 @@ export interface SavedProjectItem {
   values: SavedItemValue[];
 }
 
+export interface SavedProjectView {
+  number: number;
+  name: string;
+  layout: string;
+  filter: string | null;
+  visibleFields: string[];
+  sortBy: string[];
+  groupBy: string[];
+  verticalGroupBy: string[];
+}
+
+export interface SavedStatusUpdate {
+  status: string | null;
+  body: string;
+  startDate: string | null;
+  targetDate: string | null;
+  createdAt: string;
+  author: string;
+}
+
 export interface SavedProject {
   id: string;
   number: number;
@@ -54,8 +84,11 @@ export interface SavedProject {
   public: boolean;
   url: string;
   owner: { type: string; login: string };
+  /** `owner/name` of each repository the project is linked to. */
+  linkedRepos: string[];
   fields: SavedProjectField[];
-  views: { number: number; name: string; layout: string; filter: string | null }[];
+  views: SavedProjectView[];
+  statusUpdates: SavedStatusUpdate[];
   items: SavedProjectItem[];
 }
 
@@ -64,31 +97,51 @@ interface PageInfo {
   endCursor: string | null;
 }
 
+const FIELD_NAME = 'field{ ... on ProjectV2FieldCommon{ name } }';
+const COMMON_NAME = '... on ProjectV2FieldCommon{ name }';
+
+const PROJECT_NODE = `
+  id number title shortDescription readme closed public url
+  owner{ __typename ... on Organization{ login } ... on User{ login } }
+  repositories(first:100){ nodes{ nameWithOwner } }
+  fields(first:100){ nodes{
+    __typename
+    ... on ProjectV2FieldCommon{ name dataType }
+    ... on ProjectV2SingleSelectField{ options{ name color description } }
+    ... on ProjectV2MultiSelectField{ isIssueField multiSelectOptions{ name color description } }
+    ... on ProjectV2IterationField{ configuration{
+      startDay duration
+      iterations{ title startDate duration }
+      completedIterations{ title startDate duration }
+    } }
+  } }
+  views(first:50){ nodes{
+    number name layout filter
+    fields(first:50){ nodes{ ${COMMON_NAME} } }
+    sortByFields(first:10){ nodes{ direction ${FIELD_NAME} } }
+    groupByFields(first:5){ nodes{ ${COMMON_NAME} } }
+    verticalGroupByFields(first:5){ nodes{ ${COMMON_NAME} } }
+  } }
+  statusUpdates(first:100){ nodes{ status body startDate targetDate createdAt creator{ login } } }
+`;
+
 export const PROJECTS_QUERY = `query($owner:String!,$name:String!,$after:String){
   repository(owner:$owner,name:$name){
-    projectsV2(first:20,after:$after){
+    projectsV2(first:10,after:$after){
       pageInfo{ hasNextPage endCursor }
-      nodes{
-        id number title shortDescription readme closed public url
-        owner{ __typename ... on Organization{ login } ... on User{ login } }
-        fields(first:100){ nodes{
-          __typename
-          ... on ProjectV2FieldCommon{ name dataType }
-          ... on ProjectV2SingleSelectField{ options{ name color description } }
-          ... on ProjectV2MultiSelectField{ isIssueField multiSelectOptions{ name color description } }
-          ... on ProjectV2IterationField{ configuration{
-            startDay duration
-            iterations{ title startDate duration }
-            completedIterations{ title startDate duration }
-          } }
-        } }
-        views(first:50){ nodes{ number name layout filter } }
-      }
+      nodes{ ${PROJECT_NODE} }
     }
   }
 }`;
 
-const FIELD_NAME = 'field{ ... on ProjectV2FieldCommon{ name } }';
+export const ORG_PROJECTS_QUERY = `query($owner:String!,$after:String){
+  organization(login:$owner){
+    projectsV2(first:10,after:$after){
+      pageInfo{ hasNextPage endCursor }
+      nodes{ ${PROJECT_NODE} }
+    }
+  }
+}`;
 
 export const ITEMS_QUERY = `query($id:ID!,$after:String){
   node(id:$id){ ... on ProjectV2{
@@ -131,6 +184,12 @@ function nodesOf(value: unknown): Raw[] {
   return Array.isArray(nodes) ? nodes.filter((n) => n && typeof n === 'object').map(rec) : [];
 }
 
+function namesOf(value: unknown): string[] {
+  return nodesOf(value)
+    .map((n) => str(n.name))
+    .filter(Boolean);
+}
+
 function fieldOf(raw: Raw): SavedProjectField | null {
   const name = str(raw.name);
   const dataType = str(raw.dataType);
@@ -145,8 +204,8 @@ function fieldOf(raw: Raw): SavedProjectField | null {
       description: str(rec(o).description),
     }));
   }
-  const config = rec(raw.configuration);
   if (raw.configuration) {
+    const config = rec(raw.configuration);
     const its = (value: unknown) =>
       Array.isArray(value)
         ? value.map((i) => ({
@@ -239,50 +298,112 @@ async function projectItems(
   return items;
 }
 
-export async function backupProjects(
+async function projectOf(token: string, node: Raw, sleep?: SleepFn): Promise<SavedProject | null> {
+  const id = str(node.id);
+  if (!id) return null;
+  const ownerRaw = rec(node.owner);
+  return {
+    id,
+    number: Number(node.number),
+    title: str(node.title),
+    shortDescription: str(node.shortDescription) || null,
+    readme: str(node.readme) || null,
+    closed: node.closed === true,
+    public: node.public === true,
+    url: str(node.url),
+    owner: { type: str(ownerRaw.__typename), login: str(ownerRaw.login) },
+    linkedRepos: nodesOf(node.repositories)
+      .map((r) => str(r.nameWithOwner))
+      .filter(Boolean),
+    fields: nodesOf(node.fields)
+      .map(fieldOf)
+      .filter((f): f is SavedProjectField => f !== null),
+    views: nodesOf(node.views).map((v) => ({
+      number: Number(v.number),
+      name: str(v.name),
+      layout: str(v.layout),
+      filter: str(v.filter) || null,
+      visibleFields: namesOf(v.fields),
+      sortBy: nodesOf(v.sortByFields)
+        .map((s) => `${str(rec(s.field).name)}${s.direction ? ` ${str(s.direction)}` : ''}`)
+        .filter((s) => s.trim()),
+      groupBy: namesOf(v.groupByFields),
+      verticalGroupBy: namesOf(v.verticalGroupByFields),
+    })),
+    statusUpdates: nodesOf(node.statusUpdates).map((s) => ({
+      status: str(s.status) || null,
+      body: str(s.body),
+      startDate: str(s.startDate) || null,
+      targetDate: str(s.targetDate) || null,
+      createdAt: str(s.createdAt),
+      author: str(rec(s.creator).login),
+    })),
+    items: await projectItems(token, id, sleep),
+  };
+}
+
+async function pagedProjects(
   token: string,
-  owner: string,
-  repo: string,
+  query: string,
+  variables: Record<string, unknown>,
+  pick: (data: Raw) => { pageInfo: PageInfo; nodes: unknown[] } | undefined,
   sleep?: SleepFn,
 ): Promise<SavedProject[]> {
   const projects: SavedProject[] = [];
   let after: string | null = null;
   for (;;) {
-    const data: {
-      repository?: { projectsV2?: { pageInfo: PageInfo; nodes: unknown[] } } | null;
-    } = await ghGraphql(token, PROJECTS_QUERY, { owner, name: repo, after }, sleep);
-    const page = data.repository?.projectsV2;
+    const data: Raw = await ghGraphql(token, query, { ...variables, after }, sleep);
+    const page = pick(data);
     if (!page) break;
     for (const node of page.nodes.map(rec)) {
-      const id = str(node.id);
-      if (!id) continue;
-      const ownerRaw = rec(node.owner);
-      projects.push({
-        id,
-        number: Number(node.number),
-        title: str(node.title),
-        shortDescription: str(node.shortDescription) || null,
-        readme: str(node.readme) || null,
-        closed: node.closed === true,
-        public: node.public === true,
-        url: str(node.url),
-        owner: { type: str(ownerRaw.__typename), login: str(ownerRaw.login) },
-        fields: nodesOf(node.fields)
-          .map(fieldOf)
-          .filter((f): f is SavedProjectField => f !== null),
-        views: nodesOf(node.views).map((v) => ({
-          number: Number(v.number),
-          name: str(v.name),
-          layout: str(v.layout),
-          filter: str(v.filter) || null,
-        })),
-        items: await projectItems(token, id, sleep),
-      });
+      const project = await projectOf(token, node, sleep);
+      if (project) projects.push(project);
     }
     if (!page.pageInfo.hasNextPage || !page.pageInfo.endCursor) break;
     after = page.pageInfo.endCursor;
   }
   return projects;
+}
+
+type ProjectsPage = { pageInfo: PageInfo; nodes: unknown[] } | undefined;
+
+/**
+ * Projects linked to one repository.
+ * `skipOwner` leaves out projects that owner holds. Org runs pass the org so
+ * its projects are saved once in the org file instead of once per repository.
+ */
+export async function backupProjects(
+  token: string,
+  owner: string,
+  repo: string,
+  sleep?: SleepFn,
+  skipOwner?: string,
+): Promise<SavedProject[]> {
+  const all = await pagedProjects(
+    token,
+    PROJECTS_QUERY,
+    { owner, name: repo },
+    (data) => rec(data.repository).projectsV2 as ProjectsPage,
+    sleep,
+  );
+  if (!skipOwner) return all;
+  const skip = skipOwner.toLowerCase();
+  return all.filter((p) => p.owner.login.toLowerCase() !== skip);
+}
+
+/** Every project an organization owns, linked to a repository or not. */
+export async function backupOrgProjects(
+  token: string,
+  org: string,
+  sleep?: SleepFn,
+): Promise<SavedProject[]> {
+  return pagedProjects(
+    token,
+    ORG_PROJECTS_QUERY,
+    { owner: org },
+    (data) => rec(data.organization).projectsV2 as ProjectsPage,
+    sleep,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -316,28 +437,31 @@ interface LiveField {
 }
 
 export const LIVE_FIELDS_QUERY = `query($id:ID!){
-  node(id:$id){ ... on ProjectV2{ fields(first:100){ nodes{
-    ... on ProjectV2FieldCommon{ id name dataType }
-    ... on ProjectV2SingleSelectField{ options{ id name } }
-    ... on ProjectV2MultiSelectField{ isIssueField multiSelectOptions{ id name } }
-    ... on ProjectV2IterationField{ configuration{
-      iterations{ id title } completedIterations{ id title }
+  node(id:$id){ ... on ProjectV2{
+    fields(first:100){ nodes{
+      ... on ProjectV2FieldCommon{ id name dataType }
+      ... on ProjectV2SingleSelectField{ options{ id name } }
+      ... on ProjectV2MultiSelectField{ isIssueField multiSelectOptions{ id name } }
+      ... on ProjectV2IterationField{ configuration{
+        iterations{ id title } completedIterations{ id title }
+      } }
     } }
-  } } } }
+    views(first:20){ nodes{ id name } }
+  } }
 }`;
 
-async function liveFields(
+async function liveProject(
   token: string,
   projectId: string,
   sleep?: SleepFn,
-): Promise<Map<string, LiveField>> {
-  const data: { node?: { fields?: unknown } } = await ghGraphql(
+): Promise<{ fields: Map<string, LiveField>; views: { id: string; name: string }[] }> {
+  const data: { node?: { fields?: unknown; views?: unknown } } = await ghGraphql(
     token,
     LIVE_FIELDS_QUERY,
     { id: projectId },
     sleep,
   );
-  const map = new Map<string, LiveField>();
+  const fields = new Map<string, LiveField>();
   for (const raw of nodesOf(data.node?.fields)) {
     const name = str(raw.name);
     if (!name || !str(raw.id)) continue;
@@ -353,7 +477,7 @@ async function liveFields(
         iterations.set(str(i.title), str(i.id));
       }
     }
-    map.set(name, {
+    fields.set(name, {
       id: str(raw.id),
       name,
       dataType: str(raw.dataType),
@@ -362,18 +486,25 @@ async function liveFields(
       iterations,
     });
   }
-  return map;
+  const views = nodesOf(data.node?.views).map((v) => ({ id: str(v.id), name: str(v.name) }));
+  return { fields, views };
 }
+
+/**
+ * Maps a saved issue or pull request to the node id to add to the project.
+ * Returns the id, or a short reason the item cannot be added.
+ */
+export type ContentResolver = (
+  content: Extract<SavedItemContent, { kind: 'Issue' | 'PullRequest' }>,
+) => Promise<{ id: string } | { skip: string }>;
 
 export interface ProjectRestoreContext {
   token: string;
-  /** Owner and name of the repository being restored into. */
-  owner: string;
-  repo: string;
-  /** `owner/name` of the repository the backup was taken from, lower case. */
-  sourceRepo: string;
-  /** Source issue or pull-request number → node id of what the restore created. */
-  nodeIdByNumber: Map<number, string>;
+  /** Node id of the user or organization that will own the recreated project. */
+  ownerId: string;
+  /** Maps a saved `owner/name` to a repository node id to link, or null when it does not exist. */
+  repositoryId: (nameWithOwner: string) => Promise<string | null>;
+  resolveContent: ContentResolver;
   sleep?: SleepFn;
   /** Runs one GitHub write and records it in the report. Resolves false on failure. */
   write: (fn: () => Promise<void>) => Promise<boolean>;
@@ -409,211 +540,348 @@ function itemValue(
   }
 }
 
+function layoutWord(layout: string): string {
+  return layout.toLowerCase().replace(/_layout$/, '');
+}
+
+function statusHeader(update: SavedStatusUpdate): string {
+  const who = update.author ? `@${update.author}` : 'unknown user';
+  return `> Originally by ${who} on ${update.createdAt || 'an unknown date'}. Imported by git-unas.`;
+}
+
+/** Recreate one saved project. Returns the new project id, or '' when it could not be created. */
+async function restoreOneProject(
+  ctx: ProjectRestoreContext,
+  project: SavedProject,
+): Promise<string> {
+  const { token, sleep, write, note } = ctx;
+  const label = `"${project.title}"`;
+  let projectId = '';
+  const created = await write(async () => {
+    const res: { createProjectV2?: { projectV2?: { id: string } } } = await ghGraphql(
+      token,
+      `mutation($ownerId:ID!,$title:String!){
+        createProjectV2(input:{ownerId:$ownerId,title:$title}){ projectV2{ id } }
+      }`,
+      { ownerId: ctx.ownerId, title: project.title || 'Restored project' },
+      sleep,
+    );
+    projectId = res.createProjectV2?.projectV2?.id ?? '';
+    if (!projectId) throw new Error(`createProjectV2 returned no id for ${label}`);
+  });
+  if (!created || !projectId) return '';
+
+  const unlinked: string[] = [];
+  for (const repo of project.linkedRepos ?? []) {
+    const repositoryId = await ctx.repositoryId(repo);
+    if (!repositoryId) {
+      unlinked.push(repo);
+      continue;
+    }
+    await write(async () => {
+      await ghGraphql(
+        token,
+        `mutation($p:ID!,$r:ID!){ linkProjectV2ToRepository(input:{projectId:$p,repositoryId:$r}){ repository{ id } } }`,
+        { p: projectId, r: repositoryId },
+        sleep,
+      );
+    });
+  }
+  if (unlinked.length) {
+    note(`${label}: not linked to ${unlinked.join(', ')} (repository not found in the target).`);
+  }
+
+  if (project.shortDescription || project.readme) {
+    await write(async () => {
+      await ghGraphql(
+        token,
+        `mutation($id:ID!,$d:String,$r:String){
+          updateProjectV2(input:{projectId:$id,shortDescription:$d,readme:$r}){ projectV2{ id } }
+        }`,
+        { id: projectId, d: project.shortDescription ?? '', r: project.readme ?? '' },
+        sleep,
+      );
+    });
+  }
+
+  for (const field of project.fields.filter(isCustomField)) {
+    const input: Record<string, unknown> = {
+      projectId,
+      dataType: field.dataType,
+      name: field.name,
+    };
+    if (field.dataType === 'SINGLE_SELECT') input.singleSelectOptions = field.options ?? [];
+    if (field.dataType === 'MULTI_SELECT') input.multiSelectOptions = field.options ?? [];
+    if (field.dataType === 'ITERATION' && field.iteration) {
+      const all = [...field.iteration.completedIterations, ...field.iteration.iterations].sort(
+        (a, b) => a.startDate.localeCompare(b.startDate),
+      );
+      if (all.length) {
+        input.iterationConfiguration = {
+          startDate: all[0].startDate,
+          duration: field.iteration.duration ?? all[0].duration,
+          iterations: all,
+        };
+      }
+    }
+    await write(async () => {
+      await ghGraphql(
+        token,
+        `mutation($input:CreateProjectV2FieldInput!){
+          createProjectV2Field(input:$input){ projectV2Field{ ... on ProjectV2FieldCommon{ id } } }
+        }`,
+        { input },
+        sleep,
+      );
+    });
+  }
+
+  let live = await liveProject(token, projectId, sleep);
+  const savedStatus = project.fields.find((f) => f.name === 'Status' && f.options?.length);
+  const liveStatus = live.fields.get('Status');
+  if (savedStatus?.options && liveStatus) {
+    const same =
+      savedStatus.options.length === liveStatus.options.size &&
+      savedStatus.options.every((o) => liveStatus.options.has(o.name));
+    if (!same) {
+      const updated = await write(async () => {
+        await ghGraphql(
+          token,
+          `mutation($id:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]){
+            updateProjectV2Field(input:{fieldId:$id,singleSelectOptions:$options}){
+              projectV2Field{ ... on ProjectV2FieldCommon{ id } }
+            }
+          }`,
+          { id: liveStatus.id, options: savedStatus.options },
+          sleep,
+        );
+      });
+      if (updated) live = await liveProject(token, projectId, sleep);
+    }
+  }
+  const fields = live.fields;
+
+  const skipped = new Map<string, number>();
+  const tally = (reason: string) => skipped.set(reason, (skipped.get(reason) ?? 0) + 1);
+  for (const item of project.items) {
+    const content = item.content;
+    if (!content) {
+      tally('hidden from the token or deleted when backed up');
+      continue;
+    }
+    let itemId = '';
+    if (content.kind === 'DraftIssue') {
+      await write(async () => {
+        const res: { addProjectV2DraftIssue?: { projectItem?: { id: string } } } = await ghGraphql(
+          token,
+          `mutation($p:ID!,$t:String!,$b:String){
+            addProjectV2DraftIssue(input:{projectId:$p,title:$t,body:$b}){ projectItem{ id } }
+          }`,
+          { p: projectId, t: content.title || 'Draft', b: content.body },
+          sleep,
+        );
+        itemId = res.addProjectV2DraftIssue?.projectItem?.id ?? '';
+      });
+    } else {
+      const resolved = await ctx.resolveContent(content);
+      if ('skip' in resolved) {
+        tally(resolved.skip);
+        continue;
+      }
+      await write(async () => {
+        const res: { addProjectV2ItemById?: { item?: { id: string } } } = await ghGraphql(
+          token,
+          `mutation($p:ID!,$c:ID!){ addProjectV2ItemById(input:{projectId:$p,contentId:$c}){ item{ id } } }`,
+          { p: projectId, c: resolved.id },
+          sleep,
+        );
+        itemId = res.addProjectV2ItemById?.item?.id ?? '';
+      });
+    }
+    if (!itemId) continue;
+
+    for (const saved of item.values) {
+      const field = fields.get(saved.field);
+      if (!field || !(isCustomField(field) || field.name === 'Status')) continue;
+      const value = itemValue(saved, field);
+      if (!value) continue;
+      await write(async () => {
+        await ghGraphql(
+          token,
+          `mutation($p:ID!,$i:ID!,$f:ID!,$v:ProjectV2FieldValue!){
+            updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:$v}){ projectV2Item{ id } }
+          }`,
+          { p: projectId, i: itemId, f: field.id, v: value },
+          sleep,
+        );
+      });
+    }
+    if (item.archived) {
+      await write(async () => {
+        await ghGraphql(
+          token,
+          `mutation($p:ID!,$i:ID!){ archiveProjectV2Item(input:{projectId:$p,itemId:$i}){ item{ id } } }`,
+          { p: projectId, i: itemId },
+          sleep,
+        );
+      });
+    }
+  }
+  for (const [reason, count] of skipped) {
+    note(`${label}: ${count} item(s) not added: ${reason}.`);
+  }
+
+  // Views: GitHub creates a default view with every new project. The first
+  // saved view takes it over; the rest are created. Filter is only accepted
+  // on update, and sort and group-by have no input at all.
+  const manual: string[] = [];
+  for (const [index, view] of (project.views ?? []).entries()) {
+    const visibleFieldIds = view.visibleFields
+      .map((name) => fields.get(name)?.id)
+      .filter((id): id is string => !!id);
+    const configuration = visibleFieldIds.length ? { visibleFieldIds } : undefined;
+    let viewId = index === 0 ? (live.views[0]?.id ?? '') : '';
+    if (!viewId) {
+      await write(async () => {
+        const res: { createProjectV2View?: { projectV2View?: { id: string } } } = await ghGraphql(
+          token,
+          `mutation($p:ID!,$n:String!,$l:ProjectV2ViewLayout!,$c:ProjectV2ViewConfigurationInput){
+            createProjectV2View(input:{projectId:$p,name:$n,layout:$l,configuration:$c}){ projectV2View{ id } }
+          }`,
+          {
+            p: projectId,
+            n: view.name || 'View',
+            l: view.layout || 'TABLE_LAYOUT',
+            c: configuration,
+          },
+          sleep,
+        );
+        viewId = res.createProjectV2View?.projectV2View?.id ?? '';
+      });
+      if (viewId && view.filter) {
+        await write(async () => {
+          await ghGraphql(
+            token,
+            `mutation($v:ID!,$f:String){ updateProjectV2View(input:{viewId:$v,filter:$f}){ projectV2View{ id } } }`,
+            { v: viewId, f: view.filter },
+            sleep,
+          );
+        });
+      }
+    } else {
+      await write(async () => {
+        await ghGraphql(
+          token,
+          `mutation($v:ID!,$n:String,$l:ProjectV2ViewLayout,$f:String,$c:ProjectV2ViewConfigurationInput){
+            updateProjectV2View(input:{viewId:$v,name:$n,layout:$l,filter:$f,configuration:$c}){ projectV2View{ id } }
+          }`,
+          {
+            v: viewId,
+            n: view.name || 'View',
+            l: view.layout || 'TABLE_LAYOUT',
+            f: view.filter ?? '',
+            c: configuration,
+          },
+          sleep,
+        );
+      });
+    }
+    const layoutBits = [
+      view.sortBy.length ? `sort ${view.sortBy.join(', ')}` : '',
+      view.groupBy.length ? `group by ${view.groupBy.join(', ')}` : '',
+      view.verticalGroupBy.length ? `columns by ${view.verticalGroupBy.join(', ')}` : '',
+    ].filter(Boolean);
+    if (layoutBits.length) {
+      manual.push(`${view.name} (${layoutWord(view.layout)}: ${layoutBits.join('; ')})`);
+    }
+  }
+  if (manual.length) {
+    note(
+      `${label}: views were recreated, but GitHub has no API for sort or grouping. Set these by hand: ${manual.join('; ')}.`,
+    );
+  }
+
+  const updates = [...(project.statusUpdates ?? [])].sort((a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  for (const update of updates) {
+    await write(async () => {
+      await ghGraphql(
+        token,
+        `mutation($p:ID!,$s:ProjectV2StatusUpdateStatus,$b:String,$sd:Date,$td:Date){
+          createProjectV2StatusUpdate(input:{projectId:$p,status:$s,body:$b,startDate:$sd,targetDate:$td}){ statusUpdate{ id } }
+        }`,
+        {
+          p: projectId,
+          s: update.status,
+          b: `${statusHeader(update)}\n\n${update.body}`.trim(),
+          sd: update.startDate,
+          td: update.targetDate,
+        },
+        sleep,
+      );
+    });
+  }
+
+  if (project.closed) {
+    await write(async () => {
+      await ghGraphql(
+        token,
+        `mutation($id:ID!){ updateProjectV2(input:{projectId:$id,closed:true}){ projectV2{ id } } }`,
+        { id: projectId },
+        sleep,
+      );
+    });
+  }
+  return projectId;
+}
+
 export async function restoreProjects(
   ctx: ProjectRestoreContext,
   projects: SavedProject[],
 ): Promise<void> {
-  const { token, sleep, write, note } = ctx;
-  const ids: { repository?: { id: string; owner: { id: string } } | null } = await ghGraphql(
+  for (const project of projects) {
+    await restoreOneProject(ctx, project);
+  }
+}
+
+/** Node id of a user or organization login. */
+export async function ownerNodeId(
+  token: string,
+  login: string,
+  sleep?: SleepFn,
+): Promise<string | null> {
+  const data: { repositoryOwner?: { id?: string } | null } = await ghGraphql(
     token,
-    'query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ id owner{ id } } }',
-    { owner: ctx.owner, name: ctx.repo },
+    'query($l:String!){ repositoryOwner(login:$l){ id } }',
+    { l: login },
     sleep,
   );
-  const repositoryId = ids.repository?.id;
-  const ownerId = ids.repository?.owner.id;
-  if (!repositoryId || !ownerId) {
-    throw new Error('Could not resolve the repository and owner ids for Projects v2');
-  }
+  return data.repositoryOwner?.id ?? null;
+}
 
-  for (const project of projects) {
-    let projectId = '';
-    const created = await write(async () => {
-      const res: { createProjectV2?: { projectV2?: { id: string } } } = await ghGraphql(
+/** Repository node id lookups, cached. A missing repository resolves to null. */
+export function repositoryIdLookup(
+  token: string,
+  sleep?: SleepFn,
+): (nameWithOwner: string) => Promise<string | null> {
+  const cache = new Map<string, Promise<string | null>>();
+  return (nameWithOwner: string) => {
+    const key = nameWithOwner.toLowerCase();
+    let hit = cache.get(key);
+    if (!hit) {
+      const [owner, name] = nameWithOwner.split('/');
+      hit = ghGraphql<{ repository?: { id?: string } | null }>(
         token,
-        `mutation($ownerId:ID!,$title:String!,$repositoryId:ID!){
-          createProjectV2(input:{ownerId:$ownerId,title:$title,repositoryId:$repositoryId}){ projectV2{ id } }
-        }`,
-        { ownerId, title: project.title || 'Restored project', repositoryId },
+        'query($o:String!,$n:String!){ repository(owner:$o,name:$n){ id } }',
+        { o: owner, n: name },
         sleep,
+      ).then(
+        (data) => data.repository?.id ?? null,
+        () => null,
       );
-      projectId = res.createProjectV2?.projectV2?.id ?? '';
-      if (!projectId) throw new Error(`createProjectV2 returned no id for "${project.title}"`);
-    });
-    if (!created || !projectId) continue;
-
-    if (project.shortDescription || project.readme) {
-      await write(async () => {
-        await ghGraphql(
-          token,
-          `mutation($id:ID!,$d:String,$r:String){
-            updateProjectV2(input:{projectId:$id,shortDescription:$d,readme:$r}){ projectV2{ id } }
-          }`,
-          { id: projectId, d: project.shortDescription ?? '', r: project.readme ?? '' },
-          sleep,
-        );
-      });
+      cache.set(key, hit);
     }
-
-    for (const field of project.fields.filter(isCustomField)) {
-      const input: Record<string, unknown> = {
-        projectId,
-        dataType: field.dataType,
-        name: field.name,
-      };
-      if (field.dataType === 'SINGLE_SELECT') input.singleSelectOptions = field.options ?? [];
-      if (field.dataType === 'MULTI_SELECT') input.multiSelectOptions = field.options ?? [];
-      if (field.dataType === 'ITERATION' && field.iteration) {
-        const all = [...field.iteration.completedIterations, ...field.iteration.iterations].sort(
-          (a, b) => a.startDate.localeCompare(b.startDate),
-        );
-        if (all.length) {
-          input.iterationConfiguration = {
-            startDate: all[0].startDate,
-            duration: field.iteration.duration ?? all[0].duration,
-            iterations: all,
-          };
-        }
-      }
-      await write(async () => {
-        await ghGraphql(
-          token,
-          `mutation($input:CreateProjectV2FieldInput!){
-            createProjectV2Field(input:$input){ projectV2Field{ ... on ProjectV2FieldCommon{ id } } }
-          }`,
-          { input },
-          sleep,
-        );
-      });
-    }
-
-    let fields = await liveFields(token, projectId, sleep);
-    const savedStatus = project.fields.find((f) => f.name === 'Status' && f.options?.length);
-    const liveStatus = fields.get('Status');
-    if (savedStatus?.options && liveStatus) {
-      const same =
-        savedStatus.options.length === liveStatus.options.size &&
-        savedStatus.options.every((o) => liveStatus.options.has(o.name));
-      if (!same) {
-        const updated = await write(async () => {
-          await ghGraphql(
-            token,
-            `mutation($id:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]){
-              updateProjectV2Field(input:{fieldId:$id,singleSelectOptions:$options}){
-                projectV2Field{ ... on ProjectV2FieldCommon{ id } }
-              }
-            }`,
-            { id: liveStatus.id, options: savedStatus.options },
-            sleep,
-          );
-        });
-        if (updated) fields = await liveFields(token, projectId, sleep);
-      }
-    }
-
-    let otherRepo = 0;
-    let missing = 0;
-    for (const item of project.items) {
-      const content = item.content;
-      if (!content) {
-        missing++;
-        continue;
-      }
-      let itemId = '';
-      if (content.kind === 'DraftIssue') {
-        await write(async () => {
-          const res: { addProjectV2DraftIssue?: { projectItem?: { id: string } } } =
-            await ghGraphql(
-              token,
-              `mutation($p:ID!,$t:String!,$b:String){
-                addProjectV2DraftIssue(input:{projectId:$p,title:$t,body:$b}){ projectItem{ id } }
-              }`,
-              { p: projectId, t: content.title || 'Draft', b: content.body },
-              sleep,
-            );
-          itemId = res.addProjectV2DraftIssue?.projectItem?.id ?? '';
-        });
-      } else {
-        if (content.repo.toLowerCase() !== ctx.sourceRepo) {
-          otherRepo++;
-          continue;
-        }
-        const contentId = ctx.nodeIdByNumber.get(content.number);
-        if (!contentId) {
-          missing++;
-          continue;
-        }
-        await write(async () => {
-          const res: { addProjectV2ItemById?: { item?: { id: string } } } = await ghGraphql(
-            token,
-            `mutation($p:ID!,$c:ID!){ addProjectV2ItemById(input:{projectId:$p,contentId:$c}){ item{ id } } }`,
-            { p: projectId, c: contentId },
-            sleep,
-          );
-          itemId = res.addProjectV2ItemById?.item?.id ?? '';
-        });
-      }
-      if (!itemId) continue;
-
-      for (const saved of item.values) {
-        const field = fields.get(saved.field);
-        if (!field || !(isCustomField(field) || field.name === 'Status')) continue;
-        const value = itemValue(saved, field);
-        if (!value) continue;
-        await write(async () => {
-          await ghGraphql(
-            token,
-            `mutation($p:ID!,$i:ID!,$f:ID!,$v:ProjectV2FieldValue!){
-              updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:$v}){ projectV2Item{ id } }
-            }`,
-            { p: projectId, i: itemId, f: field.id, v: value },
-            sleep,
-          );
-        });
-      }
-      if (item.archived) {
-        await write(async () => {
-          await ghGraphql(
-            token,
-            `mutation($p:ID!,$i:ID!){ archiveProjectV2Item(input:{projectId:$p,itemId:$i}){ item{ id } } }`,
-            { p: projectId, i: itemId },
-            sleep,
-          );
-        });
-      }
-    }
-
-    if (project.closed) {
-      await write(async () => {
-        await ghGraphql(
-          token,
-          `mutation($id:ID!){ updateProjectV2(input:{projectId:$id,closed:true}){ projectV2{ id } } }`,
-          { id: projectId },
-          sleep,
-        );
-      });
-    }
-
-    const label = `"${project.title}"`;
-    if (otherRepo) {
-      note(
-        `${label}: ${otherRepo} item(s) from other repositories were not added. Add them by hand or restore those repositories first.`,
-      );
-    }
-    if (missing) {
-      note(
-        `${label}: ${missing} item(s) had no restored issue or pull request to point at (not selected, failed, or hidden from the token).`,
-      );
-    }
-    if (project.views.length) {
-      note(
-        `${label}: GitHub has no API to create views. Recreate these by hand: ${project.views
-          .map(
-            (v) =>
-              `${v.name} (${v.layout.toLowerCase().replace(/_layout$/, '')}${v.filter ? `, filter "${v.filter}"` : ''})`,
-          )
-          .join('; ')}.`,
-      );
-    }
-  }
+    return hit;
+  };
 }

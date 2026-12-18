@@ -236,13 +236,19 @@ A category the token cannot read is skipped. The git mirror is still saved. The 
 
 The restore token is separate from the archive token so a read-only archive token never needs write access. Resolution order for a push: one-off token typed at restore time, then the target's token, then the global restore token, then the org entry's token, then the archive token. Before any push, git-unas asks GitHub whether that token can create or push in the target org and stops with the reason if it cannot.
 
+### Organization projects
+
+An org run saves every project the org owns once, in `<org>.org-projects.json` in the run folder (`.json.unas` when encryption is on). Repository metadata in an org run leaves those projects out, so a project linked to many repositories is not saved, or restored, many times. If the token cannot read projects, the file records `status: "skipped"` with GitHub's reason and the entry is marked with an `(org projects)` error.
+
+To restore after a loss: restore the org's repositories first, then use **Restore → Organization projects**. Preview lists each project and which referenced repositories exist in the target owner. Restore recreates each project once under the target owner, links its repositories, and adds items by repository name and issue or pull-request number. An item is only added when the issue at that number has the saved title (or the `[PR #n] title` form a closed pull request becomes), so a restore whose numbers drifted does not attach the wrong issues. Items in repositories of other owners are linked to the originals. Running the restore twice creates duplicate projects.
+
 ### Restore
 
 Restore pushes commits, branches (`refs/heads/*`), and tags (`refs/tags/*`), then the metadata categories checked for that snapshot. `refs/pull/*` is not pushed. The push uses explicit refspecs, not `git push --mirror`, because GitHub rejects pull-request refs and `--mirror` would delete refs that exist only on the target.
 
 Metadata is a sibling archive, `<owner>__<repo>.meta.tar.gz` (or `.unas` when encryption is on), next to the git tarball. A snapshot from before 1.4.0 has no metadata file. The Restore tab says so and restores git data only. Each category is best-effort on the way in and on the way out: a 403 or 404 is logged (tokens redacted) and recorded in `manifest.json` instead of failing the repository.
 
-After you pick a snapshot, the Restore tab lists the categories in that manifest. Collaborators and teams are unchecked. The restore order is: create the repository and push git refs, repository settings and topics, labels, milestones, wiki, releases and their assets, issues and pull requests in original number order, branch protection, inactive webhooks, deploy keys, collaborators and teams if you opted in, Projects v2 (project, custom fields, Status options, items pointing at the issues and pull requests just restored, field values, archived and closed state), environments (protection rules, deployment branch policies, variables), then Actions variables.
+After you pick a snapshot, the Restore tab lists the categories in that manifest. Collaborators and teams are unchecked. The restore order is: create the repository and push git refs, repository settings and topics, labels, milestones, wiki, releases and their assets, issues and pull requests in original number order, branch protection, inactive webhooks, deploy keys, collaborators and teams if you opted in, Projects v2 owned by a user and linked to the repository (project, linked repositories, custom fields, Status options, items pointing at the issues and pull requests just restored, field values, archived and closed state, views, status updates), environments (protection rules, deployment branch policies, variables), then Actions variables.
 
 GitHub cannot restore these faithfully:
 
@@ -253,7 +259,8 @@ GitHub cannot restore these faithfully:
 - **Actions and environment secret values.** Only the names are stored, and the restore report lists them. Actions and environment variable values are restored.
 - **Environment reviewers.** Team reviewer ids only exist in the original org. If GitHub rejects the reviewers, the environment is created without them and the report names them.
 - **Issue attachments.** Downloadable files are kept in the metadata archive. GitHub does not offer a way to reattach them, so the original links stay in the body.
-- **Projects v2 views.** GitHub has no API to create views. Their names, layouts, and filters are stored and listed in the restore report. Items that point at issues in other repositories are not added. A snapshot taken before 1.4.2 holds only project ids and restores no projects.
+- **Projects v2 view sort and grouping.** Views are recreated with their name, layout, filter, and visible fields. GitHub has no input for sort or group-by, so the restore report lists them per view to set by hand.
+- **Projects v2 items across repositories.** A repository restore only adds items from that repository. Organization projects are restored separately, once, after the repositories (see Organization projects below). Status updates are recreated with an `Originally by` line. A snapshot taken before 1.4.2 holds only project ids and restores no projects.
 - **Discussions.** Stored with categories, comments, replies, answers, and labels in `discussions.json`, and not recreated. Discussion numbers share the issue sequence, so each one becomes a closed placeholder issue that names it, and later issue numbers still match.
 - **Dependabot alerts.** GitHub regenerates them. They are not imported.
 - **Branch protection and rulesets.** The saved document is sent back. GitHub often rejects fields that were only in the export, and that category is then marked failed in the restore report.
@@ -364,7 +371,8 @@ Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm
 ## Changelog
 
 ### v1.4.2
-- **Projects v2, in full** — every project linked to the repository is backed up with its custom fields (text, number, date, single- and multi-select, iteration), Status options, views, and every item with its issue, pull request, or draft and its field values. Restore recreates the project linked to the repository, its fields and Status options, adds the items, sets their values, and restores archived and closed state. Views are listed for manual recreation.
+- **Organization projects** — each org run writes `<org>.org-projects.json` (`.json.unas` when encrypted) with every project the org owns, linked to a repository or not. A project that spans many repositories is saved once instead of once per repository. The Restore tab has an Organization projects section: preview shows which referenced repositories exist in the target, and restore recreates each project once after the repositories are back, matching items by repository name and number and checking the title.
+- **Projects v2, in full** — custom fields (text, number, date, single- and multi-select, iteration), Status options, views (layout, filter, visible fields), status updates, linked repositories, and every item with its issue, pull request, or draft and its field values. Restore recreates all of it, including archived and closed state. View sort and grouping have no API and are listed in the report. Single-repo entries keep repository-linked projects in the repository's metadata.
 - **Projects scope errors are reported** — GitHub answers a GraphQL query the token cannot serve with HTTP 200 and an error list. Projects used to record that as zero projects saved. It is now recorded as skipped with GitHub's message, which names `read:project`.
 - **Environments** — protection rules (wait timer, required reviewers, self-review), deployment branch policies, variables, and secret names are backed up and restored.
 - **Discussions** — backed up with categories, all comments, replies, answers, and labels. Not recreated. Their numbers become closed placeholder issues that name the discussion.
