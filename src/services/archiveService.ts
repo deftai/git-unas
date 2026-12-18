@@ -8,7 +8,9 @@ import { listOrgRepos } from './githubService';
 import { encryptFile } from './encryptService';
 import { notifyRun } from './notifyService';
 import { redactSecrets } from './redact';
+import { githubAuthArgs, githubAuthSecret, githubUrl } from './gitAuth';
 import { writeMetadataArchive, LfsResult } from './metadata/backup';
+import { findOrgProjectsFile, writeOrgProjectsFile } from './metadata/orgProjects';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -449,9 +451,17 @@ export async function archiveRepo(
   const cloneDir = path.join(tmpDir, `${repo}.git`);
 
   try {
-    const repoUrl = `https://x-access-token:${config.githubToken}@github.com/${owner}/${repo}.git`;
-    await runCommand('git', ['clone', '--mirror', '--', repoUrl, cloneDir]);
-    await fetchLfsIntoMirror(cloneDir);
+    // Token travels as a one-command header, never in the URL, so the
+    // mirror's config (and therefore the archive) does not contain it.
+    await runCommand('git', [
+      ...githubAuthArgs(config.githubToken),
+      'clone',
+      '--mirror',
+      '--',
+      githubUrl(owner, repo),
+      cloneDir,
+    ]);
+    await fetchLfsIntoMirror(cloneDir, config.githubToken);
 
     const tarName = `${owner}__${repo}.tar.gz`;
     const tarPath = path.join(destDir, tarName);
@@ -470,6 +480,7 @@ export async function archiveRepo(
     const message = err instanceof Error ? err.message : String(err);
     const redacted = redactSecrets(message, [
       config.githubToken,
+      config.githubToken ? githubAuthSecret(config.githubToken) : '',
       config.restoreToken,
       config.passphrase,
     ]);
@@ -485,7 +496,7 @@ let lastLfs: LfsResult = { status: 'skipped', reason: 'not run' };
  * Pull Git LFS objects into the mirror before it is tarred. A missing git-lfs
  * binary, or a repo that does not use LFS, is recorded and does not fail the archive.
  */
-async function fetchLfsIntoMirror(cloneDir: string): Promise<void> {
+async function fetchLfsIntoMirror(cloneDir: string, token: string): Promise<void> {
   if (process.env.GIT_UNAS_SKIP_METADATA === '1') {
     lastLfs = { status: 'skipped', reason: 'metadata backup disabled for this process' };
     return;
@@ -497,7 +508,7 @@ async function fetchLfsIntoMirror(cloneDir: string): Promise<void> {
     return;
   }
   try {
-    await runCommand('git', ['-C', cloneDir, 'lfs', 'fetch', '--all']);
+    await runCommand('git', [...githubAuthArgs(token), '-C', cloneDir, 'lfs', 'fetch', '--all']);
     lastLfs = { status: 'ok' };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -523,6 +534,7 @@ async function backupMetadataFor(
     lfs,
     encrypt: config.encrypt,
     passphrase: config.passphrase,
+    skipProjectsOwnedBy: entry.type === 'org' ? entry.owner : undefined,
   });
 }
 
@@ -630,6 +642,40 @@ async function archiveOrgEntryBody(
   }
 
   if (cacheChanged) saveArchiveCache(cache);
+
+  // Org projects are saved once per run, not once per linked repository.
+  if (
+    process.env.GIT_UNAS_SKIP_METADATA !== '1' &&
+    entry.metadataBackup !== false &&
+    entry.metadataCategories?.projects !== false
+  ) {
+    try {
+      const saved = await writeOrgProjectsFile({
+        token,
+        owner: entry.owner,
+        runDir,
+        encrypt: config.encrypt,
+        passphrase: config.passphrase,
+      });
+      if (saved.status !== 'ok') {
+        results.push({
+          repo: '(org projects)',
+          status: 'error',
+          message: saved.reason || 'org projects were not saved',
+        });
+      }
+    } catch (err) {
+      logFailure(`org projects ${entry.owner}`, err, [token, config.passphrase]);
+      results.push({
+        repo: '(org projects)',
+        status: 'error',
+        message: redactSecrets(err instanceof Error ? err.message : String(err), [
+          token,
+          config.passphrase,
+        ]),
+      });
+    }
+  }
 
   const errorRepos = results.filter((r) => r.status === 'error').map((r) => r.repo);
   completeProgress(runDir, errorRepos);
@@ -965,6 +1011,8 @@ export interface SnapshotRun {
   runDir: string;
   archivedAt: string | null;
   repos: SnapshotFile[];
+  /** Filename of the org projects file in this run, when the run is an org run that saved one. */
+  orgProjects: string | null;
 }
 
 /**
@@ -1102,6 +1150,7 @@ export function listSnapshots(baseDir: string): SnapshotRun[] {
       runDir,
       archivedAt: dated ? dated.toISOString() : null,
       repos,
+      orgProjects: findOrgProjectsFile(runDir),
     });
   }
   runs.sort((a, b) => runDirSortKey(b.runName) - runDirSortKey(a.runName));
@@ -1147,6 +1196,39 @@ export function resolveSnapshot(
     throw new Error('Snapshot symlink is broken or points outside the archive base directory');
   }
   return described;
+}
+
+/** Path of the org projects file in a run folder, confined to the archive base directory. */
+export function resolveOrgProjectsPath(baseDir: string, runDirInput: string): string {
+  if (!baseDir) throw new Error('Archive base dir is not configured');
+  const base = path.resolve(baseDir);
+  let runDir: string;
+  try {
+    runDir = confineToDir(
+      base,
+      path.isAbsolute(runDirInput) ? runDirInput : path.resolve(base, runDirInput),
+    );
+  } catch {
+    throw new Error('Run directory is outside the archive base directory');
+  }
+  // confineToDir does not follow a symlink at the run folder itself, so
+  // resolve it and check again before reading anything inside it.
+  let realRunDir: string;
+  try {
+    realRunDir = fs.realpathSync(runDir);
+  } catch {
+    throw new Error('Run directory not found');
+  }
+  const rel = path.relative(realpathDir(base), realRunDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Run directory is outside the archive base directory');
+  }
+  runDir = realRunDir;
+  const name = findOrgProjectsFile(runDir);
+  if (!name) throw new Error('This run has no org projects file');
+  const file = path.join(runDir, name);
+  if (fs.lstatSync(file).isSymbolicLink()) throw new Error('The org projects file is a symlink');
+  return file;
 }
 
 // ---------------------------------------------------------------------------

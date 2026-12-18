@@ -2,9 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { redactSecrets } from '../redact';
+import { githubAuthArgs, githubAuthSecret, githubUrl } from '../gitAuth';
 import { ghJson, SleepFn, throttleWrite } from './githubClient';
 import { planNumberedRestore } from './restorePlan';
 import { NumberedBackupItem } from './types';
+import { ownerNodeId, repositoryIdLookup, restoreProjects, SavedProject } from './projects';
+import { restoreEnvironments, SavedEnvironment } from './environments';
+import { SavedDiscussions } from './discussions';
 
 export interface CategoryReport {
   created: number;
@@ -249,18 +253,18 @@ export async function restoreMetadata(options: {
       ensure(report, 'wiki').notes.push('No wiki was stored with this snapshot');
     } else {
       await write('wiki', async () => {
-        const remote = `https://x-access-token:${token}@github.com/${owner}/${repo}.wiki.git`;
         await runGit(
           [
+            ...githubAuthArgs(token),
             '-C',
             wikiDir,
             'push',
             '--',
-            remote,
+            githubUrl(owner, repo, '.wiki.git'),
             'refs/heads/*:refs/heads/*',
             'refs/tags/*:refs/tags/*',
           ],
-          [token],
+          [token, githubAuthSecret(token)],
         );
       });
     }
@@ -309,12 +313,19 @@ export async function restoreMetadata(options: {
     }
   }
 
+  /** Source issue or pull-request number → node id of what this restore created. */
+  const nodeIdByNumber = new Map<number, string>();
+
   if (want('issues') || want('pullRequests')) {
     const items = numberedFromBackup(metaDir).filter((item) => {
       if (item.kind === 'issue') return want('issues');
       return want('pullRequests');
     });
-    const plan = planNumberedRestore(items, branches);
+    const savedDiscussions = readJson<SavedDiscussions>(metaDir, 'discussions.json');
+    const discussionTitles = new Map<number, string>(
+      (savedDiscussions?.discussions ?? []).map((d) => [d.number, d.title]),
+    );
+    const plan = planNumberedRestore(items, branches, discussionTitles);
     const highest = items.reduce((max, item) => Math.max(max, item.number), 0);
     if (highest - items.length > 500) {
       ensure(report, 'issues').notes.push(
@@ -342,16 +353,21 @@ export async function restoreMetadata(options: {
       let createdNumber: number | undefined;
       const ok = await write(category, async () => {
         if (step.action === 'pull' && step.headRef && step.baseRef) {
-          const created = await ghJson<{ number?: number }>(token, `${base}/pulls`, {
-            method: 'POST',
-            body: JSON.stringify({
-              title: step.title,
-              body: step.body,
-              head: step.headRef,
-              base: step.baseRef,
-            }),
-          });
+          const created = await ghJson<{ number?: number; node_id?: string }>(
+            token,
+            `${base}/pulls`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                title: step.title,
+                body: step.body,
+                head: step.headRef,
+                base: step.baseRef,
+              }),
+            },
+          );
           createdNumber = created.data.number;
+          if (created.data.node_id) nodeIdByNumber.set(step.sourceNumber, created.data.node_id);
           return;
         }
         const raw = rawByNumber.get(step.sourceNumber);
@@ -364,16 +380,23 @@ export async function restoreMetadata(options: {
           raw?.milestone && typeof raw.milestone === 'object'
             ? String((raw.milestone as { title?: string }).title || '')
             : '';
-        const created = await ghJson<{ number?: number; id?: number }>(token, `${base}/issues`, {
-          method: 'POST',
-          body: JSON.stringify({
-            title: step.title,
-            body: step.body,
-            labels: step.action === 'placeholder' ? [] : labels,
-            milestone: milestoneTitle ? milestoneByTitle.get(milestoneTitle) : undefined,
-          }),
-        });
+        const created = await ghJson<{ number?: number; id?: number; node_id?: string }>(
+          token,
+          `${base}/issues`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              title: step.title,
+              body: step.body,
+              labels: step.action === 'placeholder' ? [] : labels,
+              milestone: milestoneTitle ? milestoneByTitle.get(milestoneTitle) : undefined,
+            }),
+          },
+        );
         createdNumber = created.data.number;
+        if (created.data.node_id && step.action !== 'placeholder') {
+          nodeIdByNumber.set(step.sourceNumber, created.data.node_id);
+        }
         if (created.data.id) newIdByNumber.set(step.sourceNumber, created.data.id);
         if (step.close && created.data.number) {
           await ghJson(token, `${base}/issues/${created.data.number}`, {
@@ -526,42 +549,87 @@ export async function restoreMetadata(options: {
   }
 
   if (want('projects')) {
-    const projects = readJson<Record<string, unknown>[]>(metaDir, 'projects.json') ?? [];
+    const projects = readJson<SavedProject[]>(metaDir, 'projects.json') ?? [];
+    const manifest = readJson<{ owner?: string; repo?: string }>(metaDir, 'manifest.json');
+    const sourceRepo = `${manifest?.owner || owner}/${manifest?.repo || repo}`.toLowerCase();
     if (projects.length === 0) {
       ensure(report, 'projects').skipped++;
       ensure(report, 'projects').notes.push('No Projects v2 were linked to this repository');
-    }
-    for (const project of projects) {
-      await write('projects', async () => {
-        const ownerRes = await ghJson<{ data?: { repository?: { owner?: { id?: string } } } }>(
-          token,
-          '/graphql',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              query:
-                'query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ owner { id } } }',
-              variables: { owner, name: repo },
-            }),
-          },
-        );
-        const ownerId = ownerRes.data.data?.repository?.owner?.id;
-        if (!ownerId) throw new Error('Could not resolve the repository owner id for Projects v2');
-        await ghJson(token, '/graphql', {
-          method: 'POST',
-          body: JSON.stringify({
-            query:
-              'mutation($ownerId:ID!,$title:String!){ createProjectV2(input:{ownerId:$ownerId,title:$title}){ projectV2 { id } } }',
-            variables: { ownerId, title: String(project.title || 'Restored project') },
-          }),
-        });
-      });
-    }
-    if (projects.length) {
+    } else if (projects.some((p) => !Array.isArray(p.items))) {
+      ensure(report, 'projects').skipped++;
       ensure(report, 'projects').notes.push(
-        'Projects v2 items, field values, and status are backed up but not recreated. GitHub has no import for an existing project board.',
+        'This snapshot predates full Projects backup (v1.4.2) and holds only project ids. Nothing was recreated.',
+      );
+    } else {
+      if (!want('issues') || !want('pullRequests')) {
+        ensure(report, 'projects').notes.push(
+          'Issues or pull requests were not selected, so project items that point at them were not added.',
+        );
+      }
+      try {
+        const ownerId = await ownerNodeId(token, owner, sleep);
+        if (!ownerId) throw new Error(`Owner ${owner} was not found for Projects v2`);
+        const repoId = repositoryIdLookup(token, sleep);
+        const target = `${owner}/${repo}`;
+        await restoreProjects(
+          {
+            token,
+            ownerId,
+            repositoryId: (saved) => repoId(saved.toLowerCase() === sourceRepo ? target : saved),
+            resolveContent: async (content) => {
+              if (content.repo.toLowerCase() !== sourceRepo) {
+                return {
+                  skip: 'it belongs to another repository (org projects are restored from the org run)',
+                };
+              }
+              const id = nodeIdByNumber.get(content.number);
+              return id
+                ? { id }
+                : { skip: 'no restored issue or pull request for it (not selected or failed)' };
+            },
+            sleep,
+            write: (fn) => write('projects', fn),
+            note: (text) => ensure(report, 'projects').notes.push(text),
+          },
+          projects,
+        );
+      } catch (err) {
+        ensure(report, 'projects').failed++;
+        ensure(report, 'projects').notes.push(noteOf(err));
+      }
+      ensure(report, 'projects').notes.push(
+        'Projects are recreated under the repository owner and linked to the repository. A classic token needs the project scope. Organization-wide projects are restored separately from the org run.',
       );
     }
+  }
+
+  if (want('environments')) {
+    const envs = readJson<SavedEnvironment[]>(metaDir, 'environments.json') ?? [];
+    if (envs.length === 0) {
+      ensure(report, 'environments').skipped++;
+      ensure(report, 'environments').notes.push('No environments were stored with this snapshot');
+    } else {
+      await restoreEnvironments(
+        {
+          token,
+          base,
+          sleep,
+          write: (fn) => write('environments', fn),
+          note: (text) => ensure(report, 'environments').notes.push(text),
+        },
+        envs,
+      );
+    }
+  }
+
+  if (want('discussions')) {
+    const saved = readJson<SavedDiscussions>(metaDir, 'discussions.json');
+    ensure(report, 'discussions').skipped += saved?.discussions.length ?? 0;
+    ensure(report, 'discussions').notes.push(
+      saved?.discussions.length
+        ? `${saved.discussions.length} discussion(s) are kept in discussions.json in the metadata archive and are not recreated. Their numbers were filled with closed placeholder issues so later issue numbers still match.`
+        : 'No discussions were stored with this snapshot',
+    );
   }
 
   if (want('actions')) {

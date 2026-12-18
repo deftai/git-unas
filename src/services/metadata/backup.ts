@@ -5,8 +5,12 @@ import { spawn } from 'child_process';
 import { GithubApiError } from '../githubService';
 import { redactSecrets } from '../redact';
 import { encryptFile } from '../encryptService';
+import { githubAuthArgs, githubAuthSecret, githubUrl } from '../gitAuth';
 import { ghJson, ghListAll, ghListWrapped, isMissingAccess } from './githubClient';
 import { CategoryResult, MetadataCategory, MetadataManifest, enabledCategories } from './types';
+import { backupProjects } from './projects';
+import { backupEnvironments } from './environments';
+import { backupDiscussions } from './discussions';
 
 function gitUnasVersion(): string {
   try {
@@ -134,6 +138,8 @@ export async function captureRepoMetadata(options: {
   destDir: string;
   enabled?: Record<string, boolean> | null;
   lfs?: LfsResult;
+  /** Leave out projects this owner holds. Org runs save them once in the org projects file. */
+  skipProjectsOwnedBy?: string;
 }): Promise<MetadataManifest> {
   const { token, owner, repo, destDir } = options;
   const enabled = enabledCategories(options.enabled);
@@ -326,25 +332,15 @@ export async function captureRepoMetadata(options: {
   });
 
   await captureCategory(categories, 'projects', enabled, async () => {
-    const query = `query($owner:String!,$name:String!){
-      repository(owner:$owner,name:$name){
-        projectsV2(first:20){
-          nodes{ id title number
-            fields(first:20){ nodes{ ... on ProjectV2FieldCommon { name } } }
-            items(first:50){ nodes{ id type } }
-          }
-        }
-      }
-    }`;
-    const { data } = await ghJson<{
-      data?: { repository?: { projectsV2?: { nodes?: unknown[] } } };
-    }>(token, '/graphql', {
-      method: 'POST',
-      body: JSON.stringify({ query, variables: { owner, name: repo } }),
-    });
-    const nodes = data.data?.repository?.projectsV2?.nodes ?? [];
-    writeJson(destDir, 'projects.json', nodes);
-    return ok(nodes.length);
+    const projects = await backupProjects(
+      token,
+      owner,
+      repo,
+      undefined,
+      options.skipProjectsOwnedBy,
+    );
+    writeJson(destDir, 'projects.json', projects);
+    return ok(projects.length);
   });
 
   await captureCategory(categories, 'dependabot', enabled, async () => {
@@ -387,11 +383,34 @@ export async function captureRepoMetadata(options: {
     return ok(Array.isArray(workflows) ? workflows.length : 0);
   });
 
+  await captureCategory(categories, 'environments', enabled, async () => {
+    const envs = await backupEnvironments(token, base);
+    writeJson(destDir, 'environments.json', envs);
+    return ok(envs.length);
+  });
+
+  await captureCategory(categories, 'discussions', enabled, async () => {
+    const saved = await backupDiscussions(token, owner, repo);
+    if (!saved.enabled) return skipped('discussions are not enabled on this repository');
+    writeJson(destDir, 'discussions.json', saved);
+    return ok(saved.discussions.length);
+  });
+
   await captureCategory(categories, 'wiki', enabled, async () => {
     const wikiDir = path.join(destDir, 'wiki.git');
-    const remote = `https://x-access-token:${token}@github.com/${owner}/${repo}.wiki.git`;
     try {
-      await run('git', ['clone', '--mirror', '--', remote, wikiDir], [token]);
+      await run(
+        'git',
+        [
+          ...githubAuthArgs(token),
+          'clone',
+          '--mirror',
+          '--',
+          githubUrl(owner, repo, '.wiki.git'),
+          wikiDir,
+        ],
+        [token, githubAuthSecret(token)],
+      );
       return ok(1);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -428,6 +447,7 @@ export async function writeMetadataArchive(options: {
   lfs?: LfsResult;
   encrypt?: boolean;
   passphrase?: string;
+  skipProjectsOwnedBy?: string;
 }): Promise<string | null> {
   if (process.env.GIT_UNAS_SKIP_METADATA === '1') return null;
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-meta-'));
@@ -440,6 +460,7 @@ export async function writeMetadataArchive(options: {
       destDir: work,
       enabled: options.enabled,
       lfs: options.lfs,
+      skipProjectsOwnedBy: options.skipProjectsOwnedBy,
     });
     const tarName = `${options.owner}__${options.repo}.meta.tar.gz`;
     const tarPath = path.join(options.runDir, tarName);

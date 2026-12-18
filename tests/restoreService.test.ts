@@ -182,11 +182,11 @@ describe('executeRestore', () => {
     expect(args).not.toContain('--mirror');
     expect(args).not.toContain('--prune');
     expect(args).not.toContain('--force');
-    expect(
-      args.some((arg) =>
-        arg.includes('x-access-token:target-token-zzzz@github.com/deft-internal/renamed.git'),
-      ),
-    ).toBe(true);
+    // The token goes in a one-command header, never in the push URL.
+    expect(args).toContain('https://github.com/deft-internal/renamed.git');
+    const header = Buffer.from('x-access-token:target-token-zzzz').toString('base64');
+    expect(args).toContain(`http.https://github.com/.extraheader=AUTHORIZATION: basic ${header}`);
+    expect(args.join(' ')).not.toContain('target-token-zzzz');
     expect(args.join(' ')).not.toContain('refs/pull');
 
     const history = archive.loadRunHistory();

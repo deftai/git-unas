@@ -132,3 +132,48 @@ export const WRITE_SPACING_MS = 800;
 export async function throttleWrite(sleep: SleepFn = defaultSleep): Promise<void> {
   await sleep(WRITE_SPACING_MS);
 }
+
+interface GraphqlError {
+  type?: string;
+  message?: string;
+}
+
+/**
+ * POST a GraphQL query and return `data`.
+ *
+ * GitHub answers a GraphQL query it cannot fully serve with HTTP 200 and an
+ * `errors` array, and usually `data: null` for the affected fields. Treating
+ * that as success would record an empty category as backed up. Any error is
+ * thrown instead. Missing scopes and forbidden or unknown objects become a
+ * GithubApiError with status 403 so callers treat them as missing access.
+ */
+export async function ghGraphql<T>(
+  token: string,
+  query: string,
+  variables: Record<string, unknown>,
+  sleep?: SleepFn,
+): Promise<T> {
+  const { data } = await ghJson<{ data?: T; errors?: GraphqlError[] }>(
+    token,
+    '/graphql',
+    { method: 'POST', body: JSON.stringify({ query, variables }) },
+    sleep,
+  );
+  const errors = Array.isArray(data.errors) ? data.errors : [];
+  if (errors.length > 0) {
+    const message = errors
+      .map((e) => e.message || e.type || 'GraphQL error')
+      .join('; ')
+      .slice(0, 500);
+    const types = new Set(errors.map((e) => String(e.type)));
+    if (types.has('INSUFFICIENT_SCOPES')) {
+      throw new GithubApiError('/graphql', 403, 'Insufficient scopes', message);
+    }
+    if (types.has('FORBIDDEN') || types.has('NOT_FOUND')) {
+      throw new GithubApiError('/graphql', 403, 'Forbidden', message);
+    }
+    throw new Error(`GitHub GraphQL error: ${message}`);
+  }
+  if (!data.data) throw new Error('GitHub GraphQL returned no data');
+  return data.data;
+}

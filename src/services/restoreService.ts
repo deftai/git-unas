@@ -29,6 +29,7 @@ import {
   type RestoreTokenSource,
 } from './archiveService';
 import { redactSecrets } from './redact';
+import { githubAuthArgs, githubAuthSecret, githubUrl } from './gitAuth';
 
 /**
  * Explicit refspecs. `git push --mirror` is not used: GitHub rejects the
@@ -171,6 +172,7 @@ function secretsOf(
 ): Array<string | null | undefined> {
   return [
     token,
+    token ? githubAuthSecret(token) : '',
     passphrase,
     config.githubToken,
     config.restoreToken,
@@ -568,15 +570,11 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
     }
 
     note({ phase: 'push', currentRepo: `${refs.length} refs` });
-    const pushArgs = ['-C', gitDir, 'push'];
+    const pushArgs = [...githubAuthArgs(resolvedToken.token), '-C', gitDir, 'push'];
     if (force) pushArgs.push('--force');
     // `--` keeps refspecs from being parsed as flags. No --mirror and no --prune:
     // those would delete refs that exist only on the target.
-    pushArgs.push(
-      '--',
-      remoteUrl(resolvedToken.token, targetOwner, targetRepo),
-      ...RESTORE_REFSPECS,
-    );
+    pushArgs.push('--', githubUrl(targetOwner, targetRepo), ...RESTORE_REFSPECS);
     try {
       await runCommand('git', pushArgs, secrets);
     } catch (err) {
@@ -709,10 +707,6 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       endOperation();
     }
   }
-}
-
-function remoteUrl(token: string, owner: string, repo: string): string {
-  return `https://x-access-token:${token}@github.com/${owner}/${repo}.git`;
 }
 
 export function previewRestore(input: RestoreInput): Promise<RestoreResult> {

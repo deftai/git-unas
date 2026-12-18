@@ -26,6 +26,7 @@ function withHeader(item: NumberedBackupItem, extra?: string): string {
 export function planNumberedRestore(
   items: NumberedBackupItem[],
   branches: Set<string>,
+  discussions: Map<number, string> = new Map(),
 ): PlannedCreate[] {
   const byNumber = new Map<number, NumberedBackupItem>();
   for (const item of items) {
@@ -47,6 +48,20 @@ export function planNumberedRestore(
   }
   for (let n = 1; n <= max; n++) {
     const item = byNumber.get(n);
+    if (!item && discussions.has(n)) {
+      plan.push({
+        sourceNumber: n,
+        action: 'placeholder',
+        title: `[git-unas] placeholder for discussion #${n}`,
+        body: header(
+          '',
+          '',
+          `Number ${n} was the discussion "${discussions.get(n)}". GitHub cannot recreate a discussion with its number, so this closed placeholder keeps later numbers aligned. The discussion is kept in the metadata archive.`,
+        ),
+        close: true,
+      });
+      continue;
+    }
     if (!item) {
       plan.push({
         sourceNumber: n,
