@@ -14,6 +14,7 @@ jest.mock('../src/services/githubService', () => ({
   listOrgRepos: (...args: unknown[]) => listOrgRepos(...args),
 }));
 
+const TOKEN = 'ghp_schedulertesttoken';
 let tmpDir: string;
 
 function orgEntry(owner: string) {
@@ -36,7 +37,7 @@ async function setup(owners: string[]) {
   const archive = await import('../src/services/archiveService');
   archive.saveArchiveConfig({
     ...archive.loadArchiveConfig(),
-    githubToken: 'tok',
+    githubToken: TOKEN,
     baseDir: path.join(tmpDir, 'archives'),
     entries: owners.map(orgEntry),
   });
@@ -116,6 +117,38 @@ describe('scheduled archive queue', () => {
     archive.endOperation();
     await settle();
     expect(calledOwners()).toEqual(['two']);
+  });
+
+  it('reports activity for a manual run of all entries, then goes idle', async () => {
+    const archive = await setup(['one', 'two']);
+    archive.startAllNow();
+    // Listing repos: nothing to report yet, but the UI must know it is busy.
+    expect(archive.getArchiveActivity()).toEqual({
+      operation: 'archive',
+      waiting: 1,
+      progress: null,
+    });
+    expect(() => archive.startAllNow()).toThrow('already running');
+    expect(() => archive.startEntryNow('id-two')).toThrow('already running');
+    await settle();
+    expect(calledOwners()).toEqual(['one', 'two']);
+    expect(archive.getArchiveActivity()).toEqual({ operation: null, waiting: 0, progress: null });
+  });
+
+  it('stores why a repo failed, with the token redacted', async () => {
+    const archive = await setup(['one']);
+    listOrgRepos.mockResolvedValue([{ name: 'bad', archived: false, pushed_at: 'x' }]);
+    // A file where the temp dir should be makes the clone step fail.
+    const tmp = jest.spyOn(fs, 'mkdtempSync').mockImplementation(() => {
+      throw new Error(`disk full for ${TOKEN}`);
+    });
+    archive.startEntryNow('id-one');
+    await settle();
+    tmp.mockRestore();
+    const [entry] = archive.loadArchiveConfig().entries;
+    expect(entry.lastStatus).toBe('error');
+    expect(entry.lastMessage).toMatch(/^1 error: bad \(disk full/);
+    expect(entry.lastMessage).not.toContain(TOKEN);
   });
 
   it('drops waiting entries when the scheduler is stopped', async () => {

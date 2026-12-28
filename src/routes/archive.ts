@@ -4,11 +4,12 @@ import {
   saveArchiveConfig,
   maskedConfig,
   startArchiveScheduler,
-  runEntryNow,
-  runAllNow,
+  startEntryNow,
+  startAllNow,
   newEntryId,
   nextRunDate,
   getArchiveProgress,
+  getArchiveActivity,
   loadRunHistory,
   listSnapshots,
   resolveSnapshot,
@@ -358,32 +359,38 @@ archiveRouter.get('/progress', (_req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// POST /api/archive/run  — run all enabled entries immediately
+// GET /api/archive/activity  — what is running now, and what is waiting
 // ---------------------------------------------------------------------------
-archiveRouter.post('/run', async (_req: Request, res: Response) => {
+archiveRouter.get('/activity', (_req: Request, res: Response) => {
+  res.json(getArchiveActivity());
+});
+
+function sendStartError(res: Response, err: unknown): void {
+  const status = err instanceof Error && /already running/.test(err.message) ? 409 : 500;
+  res.status(status).json({ error: publicError(err, loadArchiveConfig()) });
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/archive/run  — start all enabled entries; returns before they finish
+// ---------------------------------------------------------------------------
+archiveRouter.post('/run', (_req: Request, res: Response) => {
   try {
-    await runAllNow();
-    res.json({ success: true });
+    startAllNow();
+    res.status(202).json({ success: true });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    sendStartError(res, err);
   }
 });
 
 // ---------------------------------------------------------------------------
-// POST /api/archive/run/:id  — run one entry immediately
+// POST /api/archive/run/:id  — start one entry; returns before it finishes
 // ---------------------------------------------------------------------------
-archiveRouter.post('/run/:id', async (req: Request, res: Response) => {
-  const id = req.params['id'] as string;
+archiveRouter.post('/run/:id', (req: Request, res: Response) => {
   try {
-    await runEntryNow(id);
-    const config = loadArchiveConfig();
-    const entry = config.entries.find((e) => e.id === id);
-    res.json({ success: true, entry: entry ? maskToken(entry) : entry });
+    startEntryNow(req.params['id'] as string);
+    res.status(202).json({ success: true });
   } catch (err) {
-    const config = loadArchiveConfig();
-    const status = err instanceof Error && /already running/.test(err.message) ? 409 : 500;
-    res.status(status).json({ error: publicError(err, config) });
+    sendStartError(res, err);
   }
 });
 

@@ -862,6 +862,18 @@ function updateEntryStatus(id: string, status: 'ok' | 'error', message: string):
   }
 }
 
+/** Name each failed repo with its reason, so the entries list explains the error. */
+function summarizeErrors(
+  errors: { repo: string; message: string }[],
+  secrets: Array<string | null | undefined>,
+): string {
+  const details = errors.map(({ repo, message }) => {
+    const reason = redactSecrets(message, secrets).replace(/\s+/g, ' ').trim();
+    return `${repo} (${reason.length > 300 ? `${reason.slice(0, 300)}…` : reason})`;
+  });
+  return `${errors.length} ${errors.length === 1 ? 'error' : 'errors'}: ${details.join(', ')}`;
+}
+
 async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<void> {
   try {
     if (entry.type === 'repo') {
@@ -892,7 +904,7 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
         updateEntryStatus(
           entry.id,
           'error',
-          `${errors.length} errors: ${errors.map((e) => e.repo).join(', ')}`,
+          summarizeErrors(errors, [tokenForEntry(config, entry), config.passphrase]),
         );
       }
     }
@@ -966,34 +978,46 @@ export function endOperation(): void {
   runNextPending();
 }
 
-/** Run one entry immediately outside the scheduler (for manual trigger). */
-export async function runEntryNow(id: string): Promise<void> {
+const BUSY_MESSAGE = 'An archive or restore is already running';
+
+/**
+ * Start one entry in the background. Throws when it does not exist or something
+ * is running. A run can outlast the proxy's timeout, so callers must not wait
+ * for it; follow it with getArchiveActivity().
+ */
+export function startEntryNow(id: string): void {
   const config = loadArchiveConfig();
   const entry = config.entries.find((e) => e.id === id);
   if (!entry) throw new Error(`No archive entry with id=${id}`);
-  if (!tryBeginOperation('archive')) {
-    throw new Error('An archive or restore is already running');
-  }
-  try {
-    await runEntry(entry, config);
-  } finally {
-    endOperation();
-  }
+  if (!tryBeginOperation('archive')) throw new Error(BUSY_MESSAGE);
+  void runEntry(entry, config).finally(() => endOperation());
 }
 
-/** Run all enabled entries immediately. */
-export async function runAllNow(): Promise<void> {
-  if (!tryBeginOperation('archive')) {
-    throw new Error('An archive or restore is already running');
+/** Queue every enabled entry and start the first. Throws when something is running. */
+export function startAllNow(): void {
+  if (_operation) throw new Error(BUSY_MESSAGE);
+  for (const entry of loadArchiveConfig().entries) {
+    if (entry.enabled && !_pendingEntryIds.includes(entry.id)) _pendingEntryIds.push(entry.id);
   }
-  try {
-    const config = loadArchiveConfig();
-    for (const entry of config.entries.filter((e) => e.enabled)) {
-      await runEntry(entry, config);
-    }
-  } finally {
-    endOperation();
-  }
+  runNextPending();
+}
+
+export interface ArchiveActivity {
+  /** What holds the operation lock, or null when idle. */
+  operation: Operation | null;
+  /** Entries still waiting to run. */
+  waiting: number;
+  /** Null until the running operation has reported progress of its own. */
+  progress: ArchiveProgress | null;
+}
+
+export function getArchiveActivity(): ArchiveActivity {
+  return {
+    operation: _operation,
+    waiting: _pendingEntryIds.length,
+    // A finished row belongs to the previous run.
+    progress: _operation && _progress && !_progress.done ? _progress : null,
+  };
 }
 
 /** Generate a new entry ID. */

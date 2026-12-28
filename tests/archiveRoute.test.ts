@@ -26,8 +26,9 @@ jest.mock('../src/services/archiveService', () => ({
   })),
   startArchiveScheduler: jest.fn(),
   stopArchiveScheduler: jest.fn(),
-  runEntryNow: jest.fn().mockResolvedValue(undefined),
-  runAllNow: jest.fn().mockResolvedValue(undefined),
+  startEntryNow: jest.fn(),
+  startAllNow: jest.fn(),
+  getArchiveActivity: jest.fn(),
   newEntryId: jest.fn().mockReturnValue('uuid-1234'),
   nextRunDate: jest.fn().mockReturnValue(new Date('2026-12-01T02:00:00Z')),
   listSnapshots: jest.fn().mockReturnValue([]),
@@ -83,8 +84,8 @@ import {
   loadArchiveConfig,
   saveArchiveConfig,
   startArchiveScheduler,
-  runEntryNow,
-  runAllNow,
+  startEntryNow,
+  startAllNow,
   newEntryId,
   listSnapshots,
   addRestoreTarget,
@@ -99,8 +100,8 @@ import {
 
 const mockLoadArchiveConfig = loadArchiveConfig as jest.MockedFunction<typeof loadArchiveConfig>;
 const mockSaveArchiveConfig = saveArchiveConfig as jest.MockedFunction<typeof saveArchiveConfig>;
-const mockRunEntryNow = runEntryNow as jest.MockedFunction<typeof runEntryNow>;
-const mockRunAllNow = runAllNow as jest.MockedFunction<typeof runAllNow>;
+const mockStartEntryNow = startEntryNow as jest.MockedFunction<typeof startEntryNow>;
+const mockStartAllNow = startAllNow as jest.MockedFunction<typeof startAllNow>;
 const mockNewEntryId = newEntryId as jest.MockedFunction<typeof newEntryId>;
 const mockListOrgRepos = listOrgRepos as jest.MockedFunction<typeof listOrgRepos>;
 const mockPreviewRestore = previewRestore as jest.MockedFunction<typeof previewRestore>;
@@ -420,12 +421,21 @@ describe('DELETE /api/archive/entries/:id', () => {
 // POST /api/archive/run
 // ---------------------------------------------------------------------------
 describe('POST /api/archive/run', () => {
-  it('calls runAllNow and returns success', async () => {
+  it('calls startAllNow and returns success', async () => {
     const app = await getApp();
     const res = await request(app).post('/api/archive/run').send({});
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(202);
     expect(res.body.success).toBe(true);
-    expect(mockRunAllNow).toHaveBeenCalled();
+    expect(mockStartAllNow).toHaveBeenCalled();
+  });
+
+  it('returns 409 when something is running', async () => {
+    mockStartAllNow.mockImplementationOnce(() => {
+      throw new Error('An archive or restore is already running');
+    });
+    const app = await getApp();
+    const res = await request(app).post('/api/archive/run').send({});
+    expect(res.status).toBe(409);
   });
 });
 
@@ -433,7 +443,7 @@ describe('POST /api/archive/run', () => {
 // POST /api/archive/run/:id
 // ---------------------------------------------------------------------------
 describe('POST /api/archive/run/:id', () => {
-  it('calls runEntryNow with the correct id', async () => {
+  it('calls startEntryNow with the correct id', async () => {
     mockLoadArchiveConfig.mockReturnValue({
       ...mockLoadArchiveConfig(),
       entries: [
@@ -455,12 +465,14 @@ describe('POST /api/archive/run/:id', () => {
     } as any);
     const app = await getApp();
     const res = await request(app).post('/api/archive/run/e1').send({});
-    expect(res.status).toBe(200);
-    expect(mockRunEntryNow).toHaveBeenCalledWith('e1');
+    expect(res.status).toBe(202);
+    expect(mockStartEntryNow).toHaveBeenCalledWith('e1');
   });
 
-  it('returns 500 when runEntryNow throws', async () => {
-    mockRunEntryNow.mockRejectedValueOnce(new Error('no entry'));
+  it('returns 500 when startEntryNow throws', async () => {
+    mockStartEntryNow.mockImplementationOnce(() => {
+      throw new Error('no entry');
+    });
     const app = await getApp();
     const res = await request(app).post('/api/archive/run/bad-id').send({});
     expect(res.status).toBe(500);

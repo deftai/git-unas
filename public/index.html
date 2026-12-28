@@ -55,15 +55,20 @@ padding:6px 14px;cursor:pointer;font-size:12px;margin-bottom:-1px;border-radius:
 .tab-btn.active{color:#8be9fd;border-bottom-color:#8be9fd}
 .tab-pane{display:none}.tab-pane.active{display:block}
 .entry-list{font-size:12px;margin-top:8px}
-.entry-row{display:grid;grid-template-columns:auto 1fr auto auto auto auto;
+.entry-row{display:grid;grid-template-columns:44px minmax(0,1fr) auto;
 align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #1e2535}
 .entry-row:last-child{border-bottom:0}
-.entry-type{font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;
+.entry-actions{display:flex;align-items:center;gap:6px}
+.entry-actions button{font-size:11px;padding:3px 8px}
+@media(max-width:600px){.entry-actions{grid-column:2;flex-wrap:wrap}}
+.entry-msg{color:#7a8190;font-size:11px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.entry-msg.err{color:#e0a0a0;white-space:normal;overflow-wrap:anywhere}
+.entry-type{text-align:center;font-size:10px;font-weight:700;padding:2px 6px;border-radius:3px;
 text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
 .entry-type.repo{background:#1e3a5f;color:#8be9fd}
 .entry-type.org{background:#2a1a4a;color:#bd93f9}
 .entry-name{color:#e8eaed;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.entry-freq{color:#9aa0a6;font-size:11px;white-space:nowrap}
+.entry-freq{color:#9aa0a6;font-size:11px}
 .repo-check-list{max-height:200px;overflow-y:auto;border:1px solid #2a3140;
 border-radius:4px;padding:6px;margin:6px 0}
 .repo-check-row{display:flex;align-items:center;gap:6px;padding:3px 0;font-size:12px}
@@ -1230,16 +1235,20 @@ async function archSaveSettings() {
   if (r.ok) { _archConfig = r.data.config; }
 }
 
+let _archEntries = [];
+
+/** Reload the entries list and return the entries. */
 async function loadArchStatus() {
   try {
     const r = await fetch('api/archive/status');
     const j = await r.json();
+    _archEntries = j.entries;
     const el = document.getElementById('arch-entries');
     document.getElementById('arch-entry-count').textContent =
       `${j.entries.length} entr${j.entries.length === 1 ? 'y' : 'ies'} · default: ${freqLabel(j.defaultFrequency)}`;
     if (!j.entries.length) {
       el.innerHTML = '<span style="color:#5a6172">No entries yet. Use the + Add tab.</span>';
-      return;
+      return _archEntries;
     }
     const groups = new Map();
     j.entries.forEach(e => {
@@ -1253,14 +1262,21 @@ async function loadArchStatus() {
       return a.localeCompare(b);
     });
     el.innerHTML = groupNames.map(name => {
-      const heading = name
-        ? `<div style="font-size:11px;color:#bd93f9;margin:8px 0 2px 0">${escHtml(name)}</div>`
+      // Without a heading, ungrouped entries look like part of the group above.
+      const heading = name || groupNames.length > 1
+        ? `<div style="font-size:11px;color:${name ? '#bd93f9' : '#7a8190'};margin:8px 0 2px 0">${escHtml(name || 'Ungrouped')}</div>`
         : '';
       return heading + groups.get(name).map(entryRow).join('');
     }).join('');
   } catch (e) {
     document.getElementById('arch-entries').innerHTML = '<span style="color:#e0a0a0">Failed to load entries.</span>';
   }
+  if (_archWatch) setArchBusy(true); // the rows were just redrawn
+  return _archEntries;
+}
+
+function archEntryName(e) {
+  return e.type === 'repo' ? `${e.owner}/${e.repo}` : e.owner;
 }
 
 function entryRow(e) {
@@ -1270,19 +1286,24 @@ function entryRow(e) {
       const freq = e.frequency ? freqLabel(e.frequency) : `default (${freqLabel(e.effectiveFrequency)})`;
       const ret = e.retentionDays != null ? `${e.retentionDays}d` : `default (${_archConfig.retentionDays ?? 30}d)`;
       const nextRun = e.nextRun ? new Date(e.nextRun).toLocaleString() : '—';
-      const lastMsg = e.lastMessage ? `<div style="color:#7a8190;font-size:11px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${e.lastMessage}">${e.lastMessage}</div>` : '';
+      const lastRun = e.lastRun ? new Date(e.lastRun).toLocaleString() : 'never';
+      const lastMsg = e.lastMessage
+        ? `<div class="entry-msg${e.lastStatus === 'error' ? ' err' : ''}" title="${escHtml(e.lastMessage)}">${escHtml(e.lastMessage)}</div>` : '';
       return `<div class="entry-row">
         <span class="entry-type ${e.type}">${e.type}</span>
         <div>
           <div class="entry-name">${escHtml(label)}</div>
-          <div class="entry-freq">${freq} · retain: ${ret} · next: ${escHtml(nextRun)}${e.token ? ' · own token' : ''}</div>
+          <div class="entry-freq">${freq} · retain: ${ret}${e.token ? ' · own token' : ''}</div>
+          <div class="entry-freq">last: ${escHtml(lastRun)} · next: ${escHtml(nextRun)}</div>
           ${lastMsg}
         </div>
-        <span>${statusPill(e)}</span>
-        <button onclick="archToggleEntry('${e.id}',${!e.enabled})" style="font-size:11px;padding:3px 8px;background:${e.enabled?'#1e3a5f':'#111621'};border-color:${e.enabled?'#1e6feb':'#3a4255'}">${e.enabled?'On':'Off'}</button>
-        <button onclick="archToggleMetadata('${e.id}',${e.metadataBackup === false})" style="font-size:11px;padding:3px 8px;background:${e.metadataBackup === false?'#111621':'#1e3a5f'};border-color:#3a4255">Metadata ${e.metadataBackup === false ? 'off' : 'on'}</button>
-        <button onclick="archRunEntry('${e.id}')" style="font-size:11px;padding:3px 8px;background:#2a4a2a;border-color:#3a6a3a">Run</button>
-        <button onclick="archRemoveEntry('${e.id}')" class="danger" style="font-size:11px;padding:3px 8px">✕</button>
+        <div class="entry-actions">
+          ${statusPill(e)}
+          <button onclick="archToggleEntry('${e.id}',${!e.enabled})" style="background:${e.enabled?'#1e3a5f':'#111621'};border-color:${e.enabled?'#1e6feb':'#3a4255'}">${e.enabled?'On':'Off'}</button>
+          <button onclick="archToggleMetadata('${e.id}',${e.metadataBackup === false})" style="background:${e.metadataBackup === false?'#111621':'#1e3a5f'};border-color:#3a4255">Metadata ${e.metadataBackup === false ? 'off' : 'on'}</button>
+          <button class="arch-run-btn" onclick="archRunEntry('${e.id}')" style="background:#2a4a2a;border-color:#3a6a3a">Run</button>
+          <button onclick="archRemoveEntry('${e.id}')" class="danger" aria-label="Remove">✕</button>
+        </div>
       </div>`;
 }
 
@@ -1306,68 +1327,95 @@ async function archToggleEntry(id, enabled) {
   else msg('arch-entries-msg', 'Update failed', false);
 }
 
-let _progressPoll = null;
+let _archWatch = null;      // interval id while something is running
+let _archRunsBefore = null; // entry id → lastRun when the watch began
 
-function startProgressPolling() {
+/** Show what the server is running. Called on load too, so a reload keeps the progress bar. */
+async function archCheckActivity() {
+  let a;
+  try {
+    const r = await fetch('api/archive/activity');
+    if (!r.ok) return; // keep watching: one failed poll must not hide a running backup
+    a = await r.json();
+  } catch { return; }
   const wrap = document.getElementById('arch-progress-wrap');
-  const fill = document.getElementById('arch-progress-fill');
-  const label = document.getElementById('arch-progress-label');
-  const pct = document.getElementById('arch-progress-pct');
-  const sub = document.getElementById('arch-progress-sub');
-  const btn = document.getElementById('arch-run-all-btn');
+  if (!a.operation) {
+    if (!_archWatch) return;
+    clearInterval(_archWatch);
+    _archWatch = null;
+    wrap.classList.remove('on');
+    setArchBusy(false);
+    archShowResult(await loadArchStatus());
+    return;
+  }
+  if (!_archWatch) {
+    _archRunsBefore = new Map(_archEntries.map(e => [e.id, e.lastRun]));
+    _archWatch = setInterval(archCheckActivity, 1500);
+    document.getElementById('arch-entries-msg').className = 'msg';
+  }
   wrap.classList.add('on');
-  btn.disabled = true;
-  if (_progressPoll) clearInterval(_progressPoll);
-  _progressPoll = setInterval(async () => {
-    try {
-      const r = await fetch('api/archive/progress');
-      const p = await r.json();
-      if (!p) { clearInterval(_progressPoll); return; }
-      const done = p.current;
-      const total = p.total || 1;
-      const pc = Math.round((done / total) * 100);
-      fill.style.width = pc + '%';
-      pct.textContent = pc + '%';
-      const skipped = p.skipped || 0;
-      const archived = done - skipped;
-      const skipNote = skipped ? `, ${skipped} symlinked` : '';
-      label.textContent = `Archiving ${p.label} (${archived}/${total} repos${skipNote}${p.errors ? ', ' + p.errors + ' errors' : ''})`;
-      sub.textContent = p.currentRepo
-        ? `${(done - skipped) === 0 && skipped === 0 ? 'Cloning' : skipped > 0 && archived === 0 ? 'Linking (unchanged)' : 'Cloning'} ${p.currentRepo}` : 'Starting…';
-      if (p.done) {
-        clearInterval(_progressPoll);
-        wrap.classList.remove('on');
-        btn.disabled = false;
-        fill.style.width = '0%';
-        loadArchStatus();
-        msg('arch-entries-msg',
-          p.errors ? `Done — ${p.current - p.errors} archived, ${p.errors} errors` : `Done — ${p.current} repos archived`,
-          !p.errors);
-      }
-    } catch { clearInterval(_progressPoll); }
-  }, 1500);
+  setArchBusy(true);
+  renderArchProgress(a);
 }
 
-async function archRunEntry(id) {
-  startProgressPolling();
-  const r = await post(`api/archive/run/${id}`, {});
-  // polling continues until progress.done
-  if (!r.ok) {
-    document.getElementById('arch-progress-wrap').classList.remove('on');
-    document.getElementById('arch-run-all-btn').disabled = false;
-    msg('arch-entries-msg', r.data.error || 'Failed', false);
-  }
+function setArchBusy(busy) {
+  document.getElementById('arch-run-all-btn').disabled = busy;
+  document.querySelectorAll('.arch-run-btn').forEach(b => { b.disabled = busy; });
 }
 
-async function archRunAll() {
-  startProgressPolling();
-  const r = await post('api/archive/run', {});
-  if (!r.ok) {
-    document.getElementById('arch-progress-wrap').classList.remove('on');
-    document.getElementById('arch-run-all-btn').disabled = false;
-    msg('arch-entries-msg', r.data.error || 'Failed', false);
+function renderArchProgress(a) {
+  const p = a.progress;
+  let label = 'Starting…', sub = 'Listing repositories', pc = 0, pct = '';
+  if (a.operation === 'update') { label = 'Installing an update…'; sub = ''; }
+  else if (p && p.kind === 'restore') { label = `Restoring ${p.label}`; sub = p.phase || ''; }
+  else if (a.operation === 'restore') { label = 'Restoring…'; sub = ''; }
+  else if (p) {
+    // Unchanged repos are counted in `skipped`, not in `current`.
+    const done = p.current + p.skipped;
+    pc = p.total ? Math.min(100, Math.round((done / p.total) * 100)) : 0;
+    pct = pc + '%';
+    label = `Archiving ${p.label}: ${done} of ${p.total}` +
+      (p.skipped ? `, ${p.skipped} unchanged` : '') + (p.errors ? `, ${p.errors} failed` : '');
+    sub = p.currentRepo ? `Current: ${p.currentRepo}` : 'Cloning…';
+    if (p.total && done >= p.total) sub = 'Finishing…';
   }
+  if (a.waiting) sub += `${sub ? ' · ' : ''}${a.waiting} more ${a.waiting === 1 ? 'entry' : 'entries'} waiting`;
+  document.getElementById('arch-progress-label').textContent = label;
+  document.getElementById('arch-progress-pct').textContent = pct;
+  document.getElementById('arch-progress-sub').textContent = sub;
+  document.getElementById('arch-progress-fill').style.width = pc + '%';
 }
+
+function archShowResult(entries) {
+  const ran = entries.filter(e => e.lastRun && e.lastRun !== _archRunsBefore.get(e.id));
+  if (!ran.length) return;
+  const failed = ran.filter(e => e.lastStatus === 'error').map(archEntryName);
+  msg('arch-entries-msg', failed.length
+    ? `Finished with errors in ${failed.join(', ')}`
+    : `Finished: ${ran.map(archEntryName).join(', ')}`, !failed.length);
+}
+
+async function archStart(path) {
+  setArchBusy(true);
+  try {
+    const r = await post(path, {});
+    // 409 means something is already running: show its progress instead of an error.
+    if (!r.ok && r.status !== 409) {
+      setArchBusy(false);
+      msg('arch-entries-msg', r.data.error || 'Failed', false);
+      return;
+    }
+  } catch (e) {
+    setArchBusy(false);
+    msg('arch-entries-msg', 'Could not start: ' + e, false);
+    return;
+  }
+  await archCheckActivity();
+  if (!_archWatch) { setArchBusy(false); loadArchStatus(); } // finished before the first poll
+}
+
+function archRunEntry(id) { return archStart(`api/archive/run/${id}`); }
+function archRunAll() { return archStart('api/archive/run'); }
 
 async function archRemoveEntry(id) {
   if (!confirm('Remove this archive entry?')) return;
@@ -2677,6 +2725,7 @@ function appInit() {
   fetchStatus(); setInterval(fetchStatus, 30000);
   loadSchedule(); setInterval(loadSchedule, 30000);
   loadArchConfig(); setInterval(loadArchStatus, 60000);
+  loadArchStatus().then(archCheckActivity); setInterval(() => { if (!_archWatch) archCheckActivity(); }, 15000);
   bwRefreshStatus();
   bwArchLoad();
   flyArchLoad();

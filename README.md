@@ -95,8 +95,9 @@ git-unas (Node.js/TypeScript — single ARM64 binary)
   ├── GET  /api/archive/status        → entries with next run + last status
   ├── POST /api/archive/entries       → add repo or org entry (optional per-entry token)
   ├── PATCH/DELETE /api/archive/entries/:id
-  ├── POST /api/archive/run           → archive all enabled entries now
-  ├── POST /api/archive/run/:id       → archive one entry now
+  ├── POST /api/archive/run           → start all enabled entries (returns at once)
+  ├── POST /api/archive/run/:id       → start one entry (returns at once)
+  ├── GET  /api/archive/activity      → what is running, its progress, entries waiting
   ├── GET  /api/archive/snapshots     → runs and repos, symlinks resolved
   ├── GET/POST /api/archive/restore-targets
   ├── PATCH/DELETE /api/archive/restore-targets/:id
@@ -374,6 +375,11 @@ npm test
 Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm64). The binary is a self-contained Node.js 22 executable — no Node.js installation required on the device.
 
 ## Changelog
+
+### v1.4.4
+- **Archive progress stays visible** — a manual run used to hold one request open until the backup finished, which nginx cut off after 5 minutes. Clicking again showed "already running" and hid the progress bar. Runs now start in the background, and the page shows progress for manual and scheduled runs, also after a reload.
+- **Failure reasons** — an entry with errors says why each repository failed, not only its name.
+- **Entries layout** — long paths no longer push the buttons out of the card, each row shows its last run, and entries without a group get their own heading.
 
 ### v1.4.3
 - **Scheduled archives no longer skipped** — entries with the same frequency fire at the same moment, and since 1.3.19 only the first one ran. The others were dropped without an error or a history record. They now wait and run one after another.
