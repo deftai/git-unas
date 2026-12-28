@@ -376,6 +376,12 @@ Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm
 
 ## Changelog
 
+### v1.4.7
+- **Clearer Slack messages** — a run counts every repository that is backed up, including unchanged ones, and gives the reason for a problem. It says "failed" only when a repository's code was not backed up, and "finished with problems" when something beside it is missing.
+- **Missing permissions are shown** — the entry, the history and Slack list what the token may not read, such as issues or pull requests. This was only in the log. For a full metadata backup, a fine-grained token needs read access to Issues, Pull requests, Actions, Webhooks, Dependabot alerts, Secrets (names only) and Variables.
+- **Failed runs are always reported** — a run that stopped early, for example because the repositories could not be listed, now appears in the history and in Slack.
+- **Longer waits for GitHub's limits** — a refused GraphQL query waits for the hourly reset. Before, it gave up after about five minutes.
+
 ### v1.4.6
 - **Far fewer GitHub requests** — comments are read for a whole repository at once, and reviews and commits in batches of pull requests. Before, each issue took 2 requests and each pull request 4, which for a large org is many times the 5,000 GitHub allows per hour. The saved data has the same format.
 - **Request limits are waited out** — a run pauses until GitHub's hourly limit resets and the page says until when. It used to give up after a few minutes, and could then save comments and reviews as empty.

@@ -491,6 +491,15 @@ export async function archiveRepo(
   }
 }
 
+/** What this run's token may not read, with the number of repos. Reset for every entry. */
+const _denied = new Map<string, number>();
+
+function deniedNote(): string {
+  if (_denied.size === 0) return '';
+  const list = [..._denied].map(([what, n]) => `${what} (${n} ${n === 1 ? 'repo' : 'repos'})`);
+  return `Not backed up, the token has no permission: ${list.join(', ')}`;
+}
+
 let lastLfs: LfsResult = { status: 'skipped', reason: 'not run' };
 
 /**
@@ -541,6 +550,9 @@ async function backupMetadataFor(
       passphrase: config.passphrase,
       skipProjectsOwnedBy: entry.type === 'org' ? entry.owner : undefined,
       note: (phase) => patchProgress({ phase }),
+      onDenied: (what) => {
+        for (const name of what) _denied.set(name, (_denied.get(name) ?? 0) + 1);
+      },
     });
     return null;
   } catch (err) {
@@ -589,7 +601,7 @@ async function listOrgReposPatiently(token: string, org: string): Promise<Github
       return await listOrgRepos(token, org);
     } catch (err) {
       const wait = (err as { retryAfterMs?: number | null }).retryAfterMs;
-      if (wait == null || attempt >= 2) throw err;
+      if (wait == null || attempt >= 5) throw err;
       await waitOutRateLimit(wait, (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     }
   }
@@ -714,8 +726,11 @@ async function archiveOrgEntryBody(
     }
   }
 
-  const errorRepos = results.filter((r) => r.status === 'error').map((r) => r.repo);
-  completeProgress(runDir, errorRepos);
+  completeProgress(
+    runDir,
+    results.filter((r) => r.status === 'error'),
+    [token, config.githubToken, config.passphrase],
+  );
 
   return results;
 }
@@ -738,6 +753,8 @@ export interface RunRecord {
   errors: number;
   errorRepos: string[];
   status: 'ok' | 'partial' | 'failed';
+  /** What went wrong or was left out, in words. */
+  note?: string;
   /** Absent on archive runs recorded before restore existed. */
   kind?: 'archive' | 'restore';
 }
@@ -767,12 +784,25 @@ export function appendRunRecord(record: Omit<RunRecord, 'id'>): RunRecord {
   if (existing.length > MAX_RUNS) existing.length = MAX_RUNS;
   fs.writeFileSync(RUNS_PATH, JSON.stringify(existing, null, 2));
 
-  const errNote = full.errors ? `, ${full.errors} errors` : '';
-  const service = full.kind === 'restore' ? 'GitHub Restore' : 'GitHub Archive';
-  const verb = full.kind === 'restore' ? 'restored' : 'archived';
-  void notifyRun(service, {
+  if (full.kind === 'restore') {
+    const errNote = full.errors ? `, ${full.errors} errors` : '';
+    void notifyRun('GitHub Restore', {
+      status: full.status,
+      message: `${full.label} — ${full.succeeded}/${full.total} restored${errNote}`,
+      durationMs: full.durationMs,
+    });
+    return full;
+  }
+  // Unchanged repos are backed up too: this run links to their latest copy.
+  const saved = full.total - full.errors;
+  const counts = full.total
+    ? ` — ${saved}/${full.total} backed up (${full.succeeded} new, ${full.skipped} unchanged)`
+    : '';
+  void notifyRun('GitHub Archive', {
     status: full.status,
-    message: `${full.label} — ${full.succeeded}/${full.total} ${verb}${errNote}`,
+    // "failed" is for a repository whose code was not backed up.
+    codeSaved: full.status === 'partial' && full.errors === 0,
+    message: `${full.label}${counts}${full.note ? `. ${full.note}` : ''}`,
     durationMs: full.durationMs,
   });
   return full;
@@ -860,7 +890,11 @@ function skipProgress(repo: string): void {
   _progress.currentRepo = repo;
 }
 
-function completeProgress(runDir?: string, errorRepos?: string[]): void {
+function completeProgress(
+  runDir: string,
+  problems: { repo: string; message: string }[],
+  secrets: Array<string | null | undefined>,
+): void {
   if (!_progress) return;
   _progress.done = true;
   // Persist the completed run to history.
@@ -873,7 +907,7 @@ function completeProgress(runDir?: string, errorRepos?: string[]): void {
   appendRunRecord({
     entryId: _progress.entryId,
     label: _progress.label,
-    runDir: runDir ?? '',
+    runDir,
     startedAt: _progress.startedAt,
     completedAt: now,
     durationMs: Date.now() - startMs,
@@ -881,9 +915,10 @@ function completeProgress(runDir?: string, errorRepos?: string[]): void {
     succeeded,
     skipped,
     errors,
-    errorRepos: errorRepos ?? [],
-    // errorRepos can name metadata or org projects while every repo succeeded.
-    status: !errors && !errorRepos?.length ? 'ok' : errors && !succeeded ? 'failed' : 'partial',
+    errorRepos: problems.map((p) => p.repo),
+    note: runNote(problems, secrets) || undefined,
+    // problems can name metadata or org projects while every repo succeeded.
+    status: !errors && !problems.length ? 'ok' : errors && !succeeded ? 'failed' : 'partial',
     kind: _progress.kind,
   });
 }
@@ -923,7 +958,19 @@ function summarizeErrors(
   );
 }
 
+/** `lead`, the problems, and what the token may not read, as sentences. */
+function runNote(
+  problems: { repo: string; message: string }[],
+  secrets: Array<string | null | undefined>,
+  lead = '',
+): string {
+  const errors = problems.length ? summarizeErrors(problems, secrets) : '';
+  return [lead, errors, deniedNote()].filter(Boolean).join('. ');
+}
+
 async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<void> {
+  const startedAt = new Date().toISOString();
+  _denied.clear();
   try {
     if (entry.type === 'repo') {
       startProgress(entry.id, `${entry.owner}/${entry.repo}`, 1);
@@ -943,15 +990,13 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
         );
         const errors = metaError ? [metadataFailure(entry.repo!, metaError)] : [];
         advanceProgress(entry.repo!, false);
-        completeProgress(
-          runDir,
-          errors.map((e) => e.repo),
+        const secrets = [entryConfig.githubToken, config.passphrase];
+        completeProgress(runDir, errors, secrets);
+        updateEntryStatus(
+          entry.id,
+          errors.length ? 'error' : 'ok',
+          runNote(errors, secrets, errors.length ? '' : dest),
         );
-        if (errors.length === 0) updateEntryStatus(entry.id, 'ok', dest);
-        else {
-          const secrets = [entryConfig.githubToken, config.passphrase];
-          updateEntryStatus(entry.id, 'error', summarizeErrors(errors, secrets));
-        }
       } finally {
         try {
           pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner, repo: entry.repo });
@@ -962,15 +1007,12 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
     } else {
       const results = await archiveOrgEntry(entry, config);
       const errors = results.filter((r) => r.status === 'error');
-      if (errors.length === 0) {
-        updateEntryStatus(entry.id, 'ok', `${results.length} repos archived`);
-      } else {
-        updateEntryStatus(
-          entry.id,
-          'error',
-          summarizeErrors(errors, [tokenForEntry(config, entry), config.passphrase]),
-        );
-      }
+      const secrets = [tokenForEntry(config, entry), config.passphrase];
+      updateEntryStatus(
+        entry.id,
+        errors.length ? 'error' : 'ok',
+        runNote(errors, secrets, errors.length ? '' : `${results.length} repos archived`),
+      );
     }
   } catch (err) {
     const secrets = [config.githubToken, config.restoreToken, entry.token, config.passphrase];
@@ -980,6 +1022,27 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
       new Error(message),
     );
     updateEntryStatus(entry.id, 'error', message);
+    // A run that stopped before its end has no history row yet, and nobody was told.
+    const recorded =
+      _progress?.entryId === entry.id && _progress.done && _progress.startedAt >= startedAt;
+    if (recorded) return;
+    const total = entry.type === 'repo' ? 1 : 0;
+    appendRunRecord({
+      entryId: entry.id,
+      label: entry.type === 'repo' ? `${entry.owner}/${entry.repo}` : `${entry.owner} (org)`,
+      runDir: '',
+      startedAt,
+      completedAt: new Date().toISOString(),
+      durationMs: Date.now() - new Date(startedAt).getTime(),
+      total,
+      succeeded: 0,
+      skipped: 0,
+      errors: 1,
+      errorRepos: [entry.repo ?? entry.owner],
+      note: message.length > 300 ? `${message.slice(0, 300)}…` : message,
+      status: 'failed',
+      kind: 'archive',
+    });
   }
 }
 

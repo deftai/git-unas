@@ -1586,14 +1586,15 @@ async function loadArchHistory() {
       const repoCount = r.errors > 0
         ? `<span style="color:#a0e0a0">${r.succeeded}</span>/<span style="color:#e0a0a0">${r.total}</span>`
         : `${r.succeeded}`;
-      const errTitle = r.errorRepos.length ? ` title="Errors: ${r.errorRepos.join(', ')}"` : '';
+      const why = r.note || (r.errorRepos.length ? `Errors: ${r.errorRepos.join(', ')}` : '');
+      const errTitle = why ? ` title="${escHtml(why)}"` : '';
       const kind = r.kind === 'restore' ? '<span class="pill amber" style="margin-right:4px">restore</span>' : '';
       return `<tr>
         <td style="white-space:nowrap;color:#9aa0a6">${date}</td>
         <td>${kind}${escHtml(r.label)}</td>
         <td${errTitle}>${repoCount}${skipNote}${r.errors ? ' <span style="color:#e0a0a0;font-size:11px">(' + r.errors + ' err)</span>' : ''}</td>
         <td style="color:#9aa0a6;white-space:nowrap">${fmtDuration(r.durationMs)}</td>
-        <td><span class="pill ${statusPillClass}">${r.status}</span></td>
+        <td${errTitle}><span class="pill ${statusPillClass}">${r.status}</span></td>
       </tr>`;
     }).join('');
   } catch {

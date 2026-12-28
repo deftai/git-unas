@@ -189,6 +189,82 @@ describe('scheduled archive queue', () => {
     expect(archive.loadRunHistory()[0]).toMatchObject({ status: 'partial', skipped: 7, errors: 0 });
   });
 
+  describe('run reports', () => {
+    const realFetch = global.fetch;
+    afterEach(() => {
+      global.fetch = realFetch;
+    });
+
+    async function runWithSlack(prepare: () => void) {
+      const texts: string[] = [];
+      global.fetch = jest.fn(async (_url: unknown, init?: RequestInit) => {
+        texts.push(JSON.parse(String(init?.body)).text);
+        return new Response('ok');
+      }) as typeof fetch;
+      fs.writeFileSync(
+        process.env.SLACK_CONFIG_PATH!,
+        JSON.stringify({ enabled: true, webhookUrl: 'https://hooks.example/x' }),
+      );
+      const archive = await setup(['one']);
+      const previous = path.join(tmpDir, 'previous.tar.gz');
+      fs.writeFileSync(previous, 'x');
+      const saved = { pushedAt: 'p', archivePath: previous };
+      fs.writeFileSync(
+        process.env.ARCHIVE_CACHE_PATH!,
+        JSON.stringify({ 'one/a': saved, 'one/b': saved }),
+      );
+      listOrgRepos.mockResolvedValue(
+        ['a', 'b'].map((name) => ({ name, archived: false, pushed_at: 'p' })),
+      );
+      prepare();
+      archive.startEntryNow('id-one');
+      await settle();
+      return {
+        texts,
+        entry: archive.loadArchiveConfig().entries[0],
+        runs: archive.loadRunHistory(),
+      };
+    }
+
+    it('does not call a run failed when all code is backed up', async () => {
+      const { texts } = await runWithSlack(() => {
+        writeMetadataArchive.mockRejectedValueOnce(new Error(`limit reached ${TOKEN}`));
+      });
+      expect(texts).toHaveLength(1);
+      expect(texts[0]).toContain('finished with problems');
+      expect(texts[0]).toContain('one (org) — 2/2 backed up (0 new, 2 unchanged)');
+      expect(texts[0]).toContain('a metadata (limit reached');
+      expect(texts[0]).not.toContain(TOKEN);
+      expect(texts[0]).not.toContain('failed');
+    });
+
+    it('lists what the token may not read without failing the run', async () => {
+      const { texts, entry, runs } = await runWithSlack(() => {
+        writeMetadataArchive.mockImplementation(async (options) => {
+          options.onDenied(['issues']);
+          return null;
+        });
+      });
+      const note = 'the token has no permission: issues (2 repos)';
+      expect(texts[0]).toContain('succeeded');
+      expect(texts[0]).toContain(note);
+      expect(entry.lastStatus).toBe('ok');
+      expect(entry.lastMessage).toContain(note);
+      expect(runs[0]).toMatchObject({ status: 'ok', note: expect.stringContaining(note) });
+    });
+
+    it('reports a run whose repositories could not be listed', async () => {
+      const { texts, runs } = await runWithSlack(() => {
+        listOrgRepos.mockRejectedValue(new Error('Bad credentials'));
+      });
+      expect(texts).toHaveLength(1);
+      expect(texts[0]).toContain('GitHub Archive failed');
+      expect(texts[0]).toContain('Bad credentials');
+      expect(runs).toHaveLength(1);
+      expect(runs[0].status).toBe('failed');
+    });
+  });
+
   it('drops waiting entries when the scheduler is stopped', async () => {
     const archive = await setup(['one']);
     archive.tryBeginOperation('restore');
