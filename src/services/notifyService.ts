@@ -21,6 +21,8 @@ export interface RunOutcomeInput {
   status: string;
   message?: string;
   durationMs?: number;
+  /** Every repository's code is safe and only something beside it is missing. */
+  codeSaved?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -142,8 +144,12 @@ export async function notifyRun(service: string, outcome: RunOutcomeInput): Prom
     if (category === 'success' && !config.notifyOnSuccess) return;
     if (category === 'failure' && !config.notifyOnFailure) return;
 
-    const icon = category === 'success' ? ':white_check_mark:' : ':x:';
-    const verb = category === 'success' ? 'succeeded' : 'failed';
+    const [icon, verb] =
+      category === 'success'
+        ? [':white_check_mark:', 'succeeded']
+        : outcome.codeSaved
+          ? [':warning:', 'finished with problems']
+          : [':x:', 'failed'];
     const dur = fmtDuration(outcome.durationMs);
 
     const parts = [`${icon} *git-unas* (${os.hostname()}) — ${service} ${verb}`];

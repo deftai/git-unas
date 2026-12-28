@@ -27,6 +27,8 @@ export interface CategoryResult {
   reason?: string;
   /** Set when data could not be read for a reason other than GitHub refusing access. */
   error?: string;
+  /** What the token has no permission to read. Any of it may be saved as empty. */
+  denied?: string[];
 }
 
 export interface MetadataManifest {

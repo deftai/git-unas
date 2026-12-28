@@ -1,5 +1,5 @@
 import { GithubApiError } from '../githubService';
-import { rateLimitDelay, waitOutRateLimit } from '../rateLimit';
+import { MAX_TOTAL_WAIT_MS, rateLimitDelay, waitOutRateLimit } from '../rateLimit';
 
 const GITHUB_API = 'https://api.github.com';
 
@@ -26,8 +26,10 @@ export async function ghJson<T>(
   init?: RequestInit,
   sleep: SleepFn = defaultSleep,
 ): Promise<GhJsonResult<T>> {
-  let lastError = 'GitHub request failed';
-  for (let attempt = 0; attempt < 6; attempt++) {
+  let attempt = 0;
+  let waits = 0;
+  let waited = 0;
+  for (;;) {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
@@ -43,18 +45,23 @@ export async function ghJson<T>(
       text = await res.text();
     } catch (err) {
       if (!canRetry) throw err;
-      await sleep(2000 * (attempt + 1));
+      await sleep(2000 * ++attempt);
       continue;
     }
-    const wait = rateLimitDelay(res, text);
+    const wait = rateLimitDelay(res, text, waits);
     if (wait !== null) {
       // Not a GithubApiError: a 403 there means "no permission" and is saved as empty.
-      if (attempt >= 5) throw new Error(`GitHub request limit still reached for ${path}`);
+      if (waited >= MAX_TOTAL_WAIT_MS) {
+        throw new Error(`GitHub request limit still reached for ${path}`);
+      }
+      waits++;
+      // Count at least a second, so a reply asking for 0 cannot loop forever.
+      waited += Math.max(wait, 1000);
       await waitOutRateLimit(wait, sleep);
       continue;
     }
     if (canRetry && TRANSIENT_STATUS.has(res.status)) {
-      await sleep(2000 * (attempt + 1));
+      await sleep(2000 * ++attempt);
       continue;
     }
     let data: T;
@@ -67,12 +74,10 @@ export async function ghJson<T>(
       }
     }
     if (!res.ok) {
-      lastError = `GitHub API ${path} → ${res.status} ${res.statusText}: ${text.slice(0, 300)}`;
       throw new GithubApiError(path, res.status, res.statusText, text.slice(0, 500));
     }
     return { data, status: res.status, headers: res.headers };
   }
-  throw new Error(lastError);
 }
 
 export async function ghListAll<T>(
@@ -146,6 +151,15 @@ export async function ghListWrapped<T>(
     page++;
   }
   return results;
+}
+
+/** The token lacks a permission, as opposed to a feature that is off or a repo without one. */
+export function isPermissionDenied(err: unknown): boolean {
+  return (
+    err instanceof GithubApiError &&
+    err.status === 403 &&
+    /not accessible by|admin rights|insufficient scopes/i.test(err.message)
+  );
 }
 
 export function isMissingAccess(err: unknown): boolean {

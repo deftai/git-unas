@@ -9,7 +9,14 @@ import { redactSecrets } from '../redact';
 import { makeWorkDir, moveIntoPlace } from '../workDir';
 import { encryptFile } from '../encryptService';
 import { githubAuthArgs, githubAuthSecret, githubUrl } from '../gitAuth';
-import { ghJson, ghListAll, ghListByCursor, ghListWrapped, isMissingAccess } from './githubClient';
+import {
+  ghJson,
+  ghListAll,
+  ghListByCursor,
+  ghListWrapped,
+  isMissingAccess,
+  isPermissionDenied,
+} from './githubClient';
 import { CategoryResult, MetadataCategory, MetadataManifest, enabledCategories } from './types';
 import { backupProjects } from './projects';
 import { backupEnvironments } from './environments';
@@ -56,6 +63,9 @@ function ok(count?: number): CategoryResult {
   return count === undefined ? { status: 'ok' } : { status: 'ok', count };
 }
 
+/** pullRequests -> pull requests */
+const readable = (name: string) => name.replace(/[A-Z]/g, (letter) => ` ${letter.toLowerCase()}`);
+
 async function captureCategory(
   categories: Record<string, CategoryResult>,
   name: MetadataCategory,
@@ -74,10 +84,23 @@ async function captureCategory(
     console.error(`[git-unas] metadata ${name} skipped: ${reason.slice(0, 300)}`);
     categories[name] = skipped(reason.slice(0, 300));
     // No access is expected for some tokens and repos. Anything else lost data.
+    if (isPermissionDenied(err)) categories[name].denied = [readable(name)];
     if (!isMissingAccess(err)) {
       categories[name].error = reason.slice(0, 300);
     }
   }
+}
+
+/** Lets a category carry on without parts it may not read, and remembers which. */
+function refusals() {
+  const denied: string[] = [];
+  return {
+    tolerate(err: unknown, what: string): void {
+      if (!isMissingAccess(err)) throw err;
+      if (isPermissionDenied(err)) denied.push(what);
+    },
+    refused: () => (denied.length ? { denied } : {}),
+  };
 }
 
 /** Write a large array one item at a time, so it never exists as one huge string. */
@@ -346,6 +369,7 @@ export async function captureRepoMetadata(options: {
   });
 
   await capture('branchProtection', async () => {
+    const { tolerate, refused } = refusals();
     const { data: repo } = await ghJson<{ default_branch?: string }>(token, base);
     const branch = repo.default_branch || 'main';
     let protection: unknown = null;
@@ -353,16 +377,16 @@ export async function captureRepoMetadata(options: {
       const res = await ghJson(token, `${base}/branches/${encodeURIComponent(branch)}/protection`);
       protection = res.data;
     } catch (err) {
-      if (!isMissingAccess(err)) throw err;
+      tolerate(err, 'branch protection');
     }
     let rulesets: unknown[] = [];
     try {
       rulesets = await ghListAll(token, `${base}/rulesets`);
     } catch (err) {
-      if (!isMissingAccess(err)) throw err;
+      tolerate(err, 'rulesets');
     }
     writeJson(destDir, 'branch-protection.json', { branch, protection, rulesets });
-    return ok(1);
+    return { ...ok(1), ...refused() };
   });
 
   await capture('webhooks', async () => {
@@ -406,21 +430,23 @@ export async function captureRepoMetadata(options: {
   });
 
   await capture('dependabot', async () => {
+    const { tolerate, refused } = refusals();
     let alerts: unknown[] = [];
     try {
       alerts = await ghListByCursor(token, `${base}/dependabot/alerts?state=open`);
     } catch (err) {
-      if (!isMissingAccess(err)) throw err;
+      tolerate(err, 'dependabot alerts');
     }
     writeJson(destDir, 'dependabot.json', { alerts });
-    return ok(alerts.length);
+    return { ...ok(alerts.length), ...refused() };
   });
 
   await capture('actions', async () => {
+    const { tolerate, refused } = refusals();
     const workflows = await ghListWrapped(token, `${base}/actions/workflows`, 'workflows').catch(
       (err) => {
-        if (isMissingAccess(err)) return [];
-        throw err;
+        tolerate(err, 'actions workflows');
+        return [];
       },
     );
     const secretRows = await ghListWrapped<{ name: string }>(
@@ -428,13 +454,13 @@ export async function captureRepoMetadata(options: {
       `${base}/actions/secrets`,
       'secrets',
     ).catch((err) => {
-      if (isMissingAccess(err)) return [];
-      throw err;
+      tolerate(err, 'actions secret names');
+      return [];
     });
     const variables = await ghListWrapped(token, `${base}/actions/variables`, 'variables').catch(
       (err) => {
-        if (isMissingAccess(err)) return [];
-        throw err;
+        tolerate(err, 'actions variables');
+        return [];
       },
     );
     writeJson(destDir, 'actions.json', {
@@ -442,7 +468,7 @@ export async function captureRepoMetadata(options: {
       secretNames: secretRows.map((secret) => secret.name),
       variables,
     });
-    return ok(Array.isArray(workflows) ? workflows.length : 0);
+    return { ...ok(Array.isArray(workflows) ? workflows.length : 0), ...refused() };
   });
 
   await capture('environments', async () => {
@@ -522,6 +548,8 @@ export async function writeMetadataArchive(options: {
   passphrase?: string;
   skipProjectsOwnedBy?: string;
   note?: (text: string) => void;
+  /** Told what the token has no permission to read. */
+  onDenied?: (what: string[]) => void;
 }): Promise<string | null> {
   if (process.env.GIT_UNAS_SKIP_METADATA === '1') return null;
   const work = makeWorkDir(options.baseDir, 'meta');
@@ -539,6 +567,8 @@ export async function writeMetadataArchive(options: {
       skipProjectsOwnedBy: options.skipProjectsOwnedBy,
       note: options.note,
     });
+    const denied = Object.values(manifest.categories).flatMap((result) => result.denied ?? []);
+    if (denied.length) options.onDenied?.(denied);
     options.note?.('metadata: saving');
     const tarName = `${options.owner}__${options.repo}.meta.tar.gz`;
     // Built in the work folder, so an interrupted run leaves nothing unencrypted in the archive.

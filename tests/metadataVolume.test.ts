@@ -133,6 +133,28 @@ describe('rate limits', () => {
     expect(rateLimitDelay(res, '{}')! / 60_000).toBeCloseTo(45, 0);
   });
 
+  it('waits for the reset when a GraphQL query costs more than what is left', () => {
+    const reset = Math.floor(Date.now() / 1000) + 30 * 60;
+    const res = reply({}, 200, {
+      'x-ratelimit-remaining': '12',
+      'x-ratelimit-reset': String(reset),
+    });
+    const body = '{"errors":[{"type":"RATE_LIMITED"}]}';
+    expect(rateLimitDelay(res, body)! / 60_000).toBeCloseTo(30, 0);
+  });
+
+  it('waits longer each time when GitHub gives no time, for over two hours', async () => {
+    const sleeps: number[] = [];
+    mockGithub(() => reply({ message: 'secondary rate limit' }, 403));
+    await expect(
+      ghJson('t', '/x', undefined, async (ms) => {
+        sleeps.push(ms / 60_000);
+      }),
+    ).rejects.toThrow('request limit');
+    expect(sleeps.slice(0, 6)).toEqual([1, 2, 4, 8, 15, 15]);
+    expect(sleeps.reduce((sum, m) => sum + m, 0)).toBeGreaterThan(120);
+  });
+
   it('does not mistake a missing permission for a rate limit', () => {
     const res = reply({}, 403, { 'x-ratelimit-remaining': '4000' });
     expect(rateLimitDelay(res, 'Resource not accessible by personal access token')).toBeNull();
@@ -194,8 +216,15 @@ describe('unreliable network', () => {
     expect(fs.readdirSync(dir)).toContain('acme__api.meta.tar.gz');
   });
 
-  it('does not report categories the token may not read', async () => {
-    mockGithub(() => reply({ message: 'Resource not accessible' }, 403));
+  it('names what the token may not read, without failing', async () => {
+    mockGithub((target) =>
+      target === '/repos/acme/api' || target.includes('/rulesets')
+        ? reply(target.includes('/rulesets') ? [] : { default_branch: 'main' })
+        : target.includes('/labels')
+          ? reply({ message: 'Issues are disabled for this repo' }, 410)
+          : reply({ message: 'Resource not accessible by personal access token' }, 403),
+    );
+    const denied: string[] = [];
     await expect(
       writeMetadataArchive({
         token: 't',
@@ -203,9 +232,17 @@ describe('unreliable network', () => {
         repo: 'api',
         runDir: dir,
         baseDir: dir,
-        enabled: only('labels', 'webhooks'),
+        enabled: only('labels', 'webhooks', 'branchProtection', 'actions'),
+        onDenied: (what) => denied.push(...what),
       }),
     ).resolves.toContain('acme__api.meta.tar.gz');
+    expect(denied.sort()).toEqual([
+      'actions secret names',
+      'actions variables',
+      'actions workflows',
+      'branch protection',
+      'webhooks',
+    ]);
   });
 });
 
