@@ -139,7 +139,13 @@ border-top:1px solid #2a3140}
 
 <!-- Status -->
 <div class="card"><h2>Status</h2>
-<div class="kv" id="status">Loading…</div></div>
+<div class="kv" id="status">Loading…</div>
+<div class="row" style="margin-top:10px">
+  <button onclick="checkUpdate()" id="update-check-btn" style="background:#111621;border-color:#3a4255;color:#c6c9cc">Check for updates</button>
+  <button onclick="installUpdate()" id="update-install-btn" style="display:none"></button>
+  <a id="update-notes" target="_blank" rel="noopener" style="display:none;color:#8be9fd;font-size:12px">Release notes</a>
+</div>
+<div class="msg" id="update-msg"></div></div>
 
 <!-- Git Clone -->
 <div class="card"><h2>Git Clone</h2>
@@ -895,6 +901,62 @@ async function fetchStatus() {
   } catch {
     document.getElementById('status').innerHTML =
       '<span class="k">Status</span><span class="pill red">unreachable</span>';
+  }
+}
+
+let _updateVersion = null;
+
+async function checkUpdate() {
+  const btn = document.getElementById('update-check-btn');
+  const install = document.getElementById('update-install-btn');
+  const notes = document.getElementById('update-notes');
+  btn.disabled = true;
+  install.style.display = notes.style.display = 'none';
+  try {
+    const r = await fetch('api/update');
+    const j = await r.json();
+    if (!r.ok) { msg('update-msg', 'Update check failed: ' + j.error, false); return; }
+    if (!j.updateAvailable) { msg('update-msg', `Up to date (v${j.current})`, true); return; }
+    _updateVersion = j.latest;
+    notes.href = j.releaseUrl;
+    notes.style.display = '';
+    const isAdmin = _currentUser && _currentUser.role === 'admin';
+    if (isAdmin) {
+      install.textContent = `Update to v${j.latest}`;
+      install.style.display = '';
+    }
+    msg('update-msg', `v${j.latest} is available (running v${j.current})` +
+      (isAdmin ? '' : '. An admin can install it.'), true);
+  } catch (e) {
+    msg('update-msg', 'Update check failed: ' + e, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function installUpdate() {
+  if (!confirm(`Install v${_updateVersion}? git-unas will restart and you will need to log in again. ` +
+    'A running tar, clone, or Bitwarden job would be interrupted.')) return;
+  spin(true, `Updating to v${_updateVersion}…`);
+  try {
+    const r = await post('api/update', { version: _updateVersion });
+    if (!r.ok) { msg('update-msg', r.data.error, false); return; }
+    // Sessions live in memory, so the restarted service answers 401.
+    const deadline = Date.now() + 12 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      let s;
+      try { s = await fetch('api/update/status'); } catch { continue; }
+      if (s.status === 401) { location.reload(); return; }
+      if (!s.ok) continue; // nginx answers 502 during the restart
+      const j = await s.json();
+      if (j.phase === 'failed') { msg('update-msg', 'Update failed: ' + j.error, false); return; }
+    }
+    msg('update-msg', 'The update did not finish in time. On the UNAS run: journalctl -u git-unas-update', false);
+  } catch (e) {
+    msg('update-msg', 'Update failed: ' + e, false);
+  } finally {
+    spin(false);
   }
 }
 

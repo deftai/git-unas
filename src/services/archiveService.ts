@@ -950,10 +950,12 @@ function runNextPending(): void {
   }
 }
 
-let _operation: 'archive' | 'restore' | null = null;
+type Operation = 'archive' | 'restore' | 'update';
 
-/** Returns false when an archive or restore is already in progress. */
-export function tryBeginOperation(kind: 'archive' | 'restore'): boolean {
+let _operation: Operation | null = null;
+
+/** Returns false when an archive, restore, or update is already in progress. */
+export function tryBeginOperation(kind: Operation): boolean {
   if (_operation) return false;
   _operation = kind;
   return true;
