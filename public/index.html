@@ -1390,8 +1390,10 @@ function renderArchProgress(a) {
     label = `Archiving ${p.label}: ${done} of ${p.total}` +
       (p.skipped ? `, ${p.skipped} unchanged` : '') + (p.errors ? `, ${p.errors} failed` : '');
     sub = p.currentRepo ? `Current: ${p.currentRepo}` : 'Cloning…';
-    if (p.total && done >= p.total) sub = 'Finishing…';
+    if (p.phase && p.phase !== 'start') sub += ` · ${p.phase}`;
+    if (p.total && done >= p.total && !p.phase) sub = 'Finishing…';
   }
+  if (a.limitedUntil) sub += ` · waiting for GitHub's request limit until ${new Date(a.limitedUntil).toLocaleTimeString()}`;
   if (a.waiting) sub += `${sub ? ' · ' : ''}${a.waiting} more ${a.waiting === 1 ? 'entry' : 'entries'} waiting`;
   document.getElementById('arch-progress-label').textContent = label;
   document.getElementById('arch-progress-pct').textContent = pct;

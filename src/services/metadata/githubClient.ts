@@ -1,4 +1,5 @@
 import { GithubApiError } from '../githubService';
+import { rateLimitDelay, waitOutRateLimit } from '../rateLimit';
 
 const GITHUB_API = 'https://api.github.com';
 
@@ -12,24 +13,11 @@ export interface GhJsonResult<T> {
   headers: Headers;
 }
 
-function waitForLimit(res: Response, body: string): number | null {
-  if (res.ok) return null;
-  const secondary = /secondary rate limit/i.test(body);
-  const remaining = res.headers.get('x-ratelimit-remaining');
-  if (!(secondary || res.status === 429 || remaining === '0')) return null;
-  const retryAfter = res.headers.get('retry-after');
-  if (retryAfter && Number.isFinite(Number(retryAfter))) {
-    return Math.min(Number(retryAfter) * 1000, 60_000);
-  }
-  const reset = res.headers.get('x-ratelimit-reset');
-  if (reset && Number.isFinite(Number(reset))) {
-    return Math.min(Math.max(0, Number(reset) * 1000 - Date.now()) + 250, 60_000);
-  }
-  return 2000;
-}
+const TRANSIENT_STATUS = new Set([502, 503, 504]);
 
 /**
- * GET/POST JSON with Retry-After and X-RateLimit-Reset handling.
+ * GET/POST JSON. Waits out GitHub's rate limits, and retries a GET after a
+ * network or gateway error. Writes are not retried: they may have gone through.
  * A 403 that is not a rate limit is thrown so the caller can skip that category.
  */
 export async function ghJson<T>(
@@ -47,11 +35,26 @@ export async function ghJson<T>(
       ...(init?.headers as Record<string, string> | undefined),
     };
     if (init?.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
-    const res = await fetch(`${GITHUB_API}${path}`, { ...init, headers });
-    const text = await res.text();
-    const wait = waitForLimit(res, text);
-    if (wait !== null && attempt < 5) {
-      await sleep(wait);
+    const canRetry = (!init?.method || init.method === 'GET') && attempt < 3;
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(`${GITHUB_API}${path}`, { ...init, headers });
+      text = await res.text();
+    } catch (err) {
+      if (!canRetry) throw err;
+      await sleep(2000 * (attempt + 1));
+      continue;
+    }
+    const wait = rateLimitDelay(res, text);
+    if (wait !== null) {
+      // Not a GithubApiError: a 403 there means "no permission" and is saved as empty.
+      if (attempt >= 5) throw new Error(`GitHub request limit still reached for ${path}`);
+      await waitOutRateLimit(wait, sleep);
+      continue;
+    }
+    if (canRetry && TRANSIENT_STATUS.has(res.status)) {
+      await sleep(2000 * (attempt + 1));
       continue;
     }
     let data: T;
@@ -72,11 +75,17 @@ export async function ghJson<T>(
   throw new Error(lastError);
 }
 
-export async function ghListAll<T>(token: string, basePath: string, sleep?: SleepFn): Promise<T[]> {
+export async function ghListAll<T>(
+  token: string,
+  basePath: string,
+  sleep?: SleepFn,
+  onPage?: (page: number) => void,
+): Promise<T[]> {
   const results: T[] = [];
   let page = 1;
   const perPage = 100;
   for (;;) {
+    onPage?.(page);
     const sep = basePath.includes('?') ? '&' : '?';
     const { data } = await ghJson<T[]>(
       token,
@@ -88,6 +97,26 @@ export async function ghListAll<T>(token: string, basePath: string, sleep?: Slee
     results.push(...data);
     if (data.length < perPage) break;
     page++;
+  }
+  return results;
+}
+
+/** For endpoints that page by cursor and refuse `page=`, such as Dependabot alerts. */
+export async function ghListByCursor<T>(
+  token: string,
+  basePath: string,
+  sleep?: SleepFn,
+): Promise<T[]> {
+  const results: T[] = [];
+  let next: string | null = `${basePath}${basePath.includes('?') ? '&' : '?'}per_page=100`;
+  while (next) {
+    const res: GhJsonResult<T[]> = await ghJson<T[]>(token, next, undefined, sleep);
+    if (!Array.isArray(res.data)) break;
+    results.push(...res.data);
+    const link = /<([^>]+)>;\s*rel="next"/.exec(res.headers.get('link') ?? '');
+    // Only the path is reused, so the token never goes to another host.
+    const url: URL | null = link ? new URL(link[1]) : null;
+    next = url && url.origin === GITHUB_API ? `${url.pathname}${url.search}` : null;
   }
   return results;
 }

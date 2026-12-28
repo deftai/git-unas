@@ -3,7 +3,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
-import { listOrgRepos } from './githubService';
+import { listOrgRepos, type GithubRepo } from './githubService';
+import { onRateLimitWait, waitOutRateLimit } from './rateLimit';
 import { encryptFile } from './encryptService';
 import { notifyRun } from './notifyService';
 import { redactSecrets } from './redact';
@@ -539,6 +540,7 @@ async function backupMetadataFor(
       encrypt: config.encrypt,
       passphrase: config.passphrase,
       skipProjectsOwnedBy: entry.type === 'org' ? entry.owner : undefined,
+      note: (phase) => patchProgress({ phase }),
     });
     return null;
   } catch (err) {
@@ -580,6 +582,19 @@ export async function archiveOrgEntry(
   }
 }
 
+/** An earlier entry can use up the hourly quota of the same GitHub account. Wait instead of failing. */
+async function listOrgReposPatiently(token: string, org: string): Promise<GithubRepo[]> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await listOrgRepos(token, org);
+    } catch (err) {
+      const wait = (err as { retryAfterMs?: number | null }).retryAfterMs;
+      if (wait == null || attempt >= 2) throw err;
+      await waitOutRateLimit(wait, (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    }
+  }
+}
+
 function metadataFailure(repo: string, message: string) {
   return { repo: `${repo} metadata`, status: 'error' as const, message };
 }
@@ -591,7 +606,7 @@ async function archiveOrgEntryBody(
   token: string,
   retention: number,
 ): Promise<{ repo: string; status: 'ok' | 'error' | 'skipped'; message: string }[]> {
-  const allRepos = await listOrgRepos(token, entry.owner);
+  const allRepos = await listOrgReposPatiently(token, entry.owner);
   const includeAll = entry.includeRepos.length === 0 || entry.includeRepos.includes('*');
 
   const repos = allRepos
@@ -609,7 +624,7 @@ async function archiveOrgEntryBody(
   let cacheChanged = false;
 
   for (const r of repos) {
-    if (_progress) _progress.currentRepo = r.name;
+    patchProgress({ currentRepo: r.name, phase: '' });
     const cacheKey = archiveCacheKey(entry.owner, r.name);
     const cached = cache[cacheKey];
     const archiveFilename = `${entry.owner}__${r.name}${config.encrypt ? '.tar.gz.unas' : '.tar.gz'}`;
@@ -782,6 +797,11 @@ export interface ArchiveProgress {
 }
 
 let _progress: ArchiveProgress | null = null;
+/** Set while a run waits for GitHub's request limit to reset. */
+let _waitingUntil: Date | null = null;
+onRateLimitWait((until) => {
+  _waitingUntil = until;
+});
 
 export function getArchiveProgress(): ArchiveProgress | null {
   return _progress;
@@ -1053,6 +1073,8 @@ export interface ArchiveActivity {
   waiting: number;
   /** Null until the running operation has reported progress of its own. */
   progress: ArchiveProgress | null;
+  /** ISO time a run resumes after GitHub's request limit, or null. */
+  limitedUntil: string | null;
 }
 
 export function getArchiveActivity(): ArchiveActivity {
@@ -1061,6 +1083,7 @@ export function getArchiveActivity(): ArchiveActivity {
     waiting: _pendingEntryIds.length,
     // A finished row belongs to the previous run.
     progress: _operation && _progress && !_progress.done ? _progress : null,
+    limitedUntil: _waitingUntil?.toISOString() ?? null,
   };
 }
 

@@ -1,3 +1,5 @@
+import { rateLimitDelay } from './rateLimit';
+
 const GITHUB_API = 'https://api.github.com';
 
 export interface GithubRepo {
@@ -24,6 +26,8 @@ export interface GithubOrg {
 export class GithubApiError extends Error {
   readonly status: number;
   readonly path: string;
+  /** Set when GitHub refused because of a rate limit: how long it asks to wait. */
+  retryAfterMs: number | null = null;
 
   constructor(path: string, status: number, statusText: string, body: string) {
     super(`GitHub API ${path} → ${status} ${statusText}: ${body.slice(0, 500)}`);
@@ -62,7 +66,9 @@ async function ghRequest<T>(path: string, token: string, init?: RequestInit): Pr
     }
   }
   if (!res.ok) {
-    throw new GithubApiError(path, res.status, res.statusText, text);
+    const err = new GithubApiError(path, res.status, res.statusText, text);
+    err.retryAfterMs = rateLimitDelay(res, text);
+    throw err;
   }
   return { data, status: res.status, headers: res.headers };
 }
