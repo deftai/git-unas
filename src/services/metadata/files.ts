@@ -1,9 +1,9 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { decryptFile } from '../encryptService';
 import { redactSecrets } from '../redact';
+import { makeWorkDir } from '../workDir';
 import { MetadataManifest } from './types';
 
 /** Git tarball path → sibling metadata archive, either plain or encrypted. */
@@ -63,8 +63,9 @@ export async function readMetadataManifest(
   metaPath: string,
   passphrase: string | undefined,
   secrets: Array<string | null | undefined>,
+  baseDir?: string,
 ): Promise<MetadataManifest | null> {
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-meta-read-'));
+  const work = makeWorkDir(baseDir, 'meta-read');
   try {
     await extractMetadataArchive(metaPath, work, passphrase, secrets);
     return readManifest(work);

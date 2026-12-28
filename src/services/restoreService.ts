@@ -1,5 +1,4 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { decryptFile } from './encryptService';
@@ -29,6 +28,7 @@ import {
   type RestoreTokenSource,
 } from './archiveService';
 import { redactSecrets } from './redact';
+import { makeWorkDir } from './workDir';
 import { githubAuthArgs, githubAuthSecret, githubUrl } from './gitAuth';
 
 /**
@@ -484,7 +484,7 @@ export async function runRestore(input: RestoreInput, dryRun: boolean): Promise<
       throw new RestoreBlockedError(block.code, block.message, inspection);
     }
 
-    workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-restore-'));
+    workDir = makeWorkDir(config.baseDir, 'restore');
     note({ phase: snapshot.encrypted ? 'decrypt' : 'extract' });
     const gitDir = await materialize(
       snapshot.resolvedPath,

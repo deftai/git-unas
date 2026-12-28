@@ -303,7 +303,8 @@ export async function restoreMetadata(options: {
               'Content-Type': 'application/octet-stream',
               Accept: 'application/vnd.github+json',
             },
-            body: fs.readFileSync(filePath),
+            // File-backed, so a 2 GB asset is not read into memory.
+            body: await fs.openAsBlob(filePath),
           });
           if (!res.ok) {
             throw new Error(`Release asset ${asset.name} upload failed (${res.status})`);

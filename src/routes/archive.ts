@@ -548,6 +548,7 @@ archiveRouter.post('/restore/metadata', async (req: Request, res: Response) => {
       metaPath,
       passphrase,
       knownSecrets(config, passphrase),
+      config.baseDir,
     );
     res.json({ available: !!manifest, manifest });
   } catch (err) {
@@ -591,6 +592,7 @@ archiveRouter.post('/restore/org-projects', async (req: Request, res: Response) 
     const file = await readOrgProjectsFile(
       resolveOrgProjectsPath(config.baseDir, runDir),
       passphrase,
+      config.baseDir,
     );
     const targetOwner =
       typeof body['targetOwner'] === 'string' && body['targetOwner'].trim()

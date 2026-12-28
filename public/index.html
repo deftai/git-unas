@@ -1241,6 +1241,8 @@ let _archEntries = [];
 async function loadArchStatus() {
   try {
     const r = await fetch('api/archive/status');
+    if (r.status === 401) { sessionExpired(); return _archEntries; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     _archEntries = j.entries;
     const el = document.getElementById('arch-entries');
@@ -1269,7 +1271,12 @@ async function loadArchStatus() {
       return heading + groups.get(name).map(entryRow).join('');
     }).join('');
   } catch (e) {
-    document.getElementById('arch-entries').innerHTML = '<span style="color:#e0a0a0">Failed to load entries.</span>';
+    // One failed refresh must not wipe a list that is already shown.
+    if (!_archEntries.length) {
+      document.getElementById('arch-entries').innerHTML =
+        `<span style="color:#e0a0a0">Could not load entries (${escHtml(e.message)}). Retrying…</span>`;
+      setTimeout(loadArchStatus, 5000);
+    }
   }
   if (_archWatch) setArchBusy(true); // the rows were just redrawn
   return _archEntries;
@@ -1327,6 +1334,11 @@ async function archToggleEntry(id, enabled) {
   else msg('arch-entries-msg', 'Update failed', false);
 }
 
+/** Sessions end when the service restarts. Go to the login form instead of showing old progress. */
+function sessionExpired() {
+  if (_currentUser) location.reload();
+}
+
 let _archWatch = null;      // interval id while something is running
 let _archRunsBefore = null; // entry id → lastRun when the watch began
 
@@ -1335,6 +1347,7 @@ async function archCheckActivity() {
   let a;
   try {
     const r = await fetch('api/archive/activity');
+    if (r.status === 401) { sessionExpired(); return; }
     if (!r.ok) return; // keep watching: one failed poll must not hide a running backup
     a = await r.json();
   } catch { return; }

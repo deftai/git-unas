@@ -1,8 +1,8 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { decryptFile, encryptFile } from '../encryptService';
 import { redactSecrets } from '../redact';
+import { makeWorkDir } from '../workDir';
 import { ghGraphql, SleepFn, throttleWrite } from './githubClient';
 import {
   backupOrgProjects,
@@ -106,13 +106,14 @@ export async function writeOrgProjectsFile(options: {
 export async function readOrgProjectsFile(
   filePath: string,
   passphrase: string | undefined,
+  baseDir?: string,
 ): Promise<OrgProjectsFile> {
   if (!filePath.endsWith('.unas')) {
     return JSON.parse(fs.readFileSync(filePath, 'utf8')) as OrgProjectsFile;
   }
   if (!passphrase)
     throw new Error('The org projects file is encrypted and no passphrase is available');
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-orgproj-'));
+  const work = makeWorkDir(baseDir, 'orgproj');
   try {
     const sealed = path.join(work, 'sealed.unas');
     const plain = path.join(work, 'projects.json');
