@@ -47,7 +47,9 @@ dpkg -i git-unas_${VER}_arm64.deb
 
 ### Upgrade
 
-Re-run `dpkg -i` with the new version. The package upgrades in-place; nginx and the service stay live with no downtime window.
+From 1.4.3 on, click **Check for updates** in the Status card. If GitHub has a newer release, an admin can install it from there. The package is checked against the SHA-256 GitHub publishes for it, and the service restarts, so you log in again. Installer output: `journalctl -u git-unas-update`.
+
+Or re-run `dpkg -i` with the new version. The package upgrades in-place; nginx and the service stay live with no downtime window.
 
 ### Uninstall
 
@@ -79,6 +81,9 @@ git-unas (Node.js/TypeScript — single ARM64 binary)
   ├── POST /api/tar/extract     → shells out to tar(1)
   ├── POST /api/encrypt/encrypt → Node.js crypto (AES-256-GCM)
   ├── POST /api/encrypt/decrypt → Node.js crypto (AES-256-GCM)
+  ├── GET  /api/update                → running version vs latest GitHub release
+  ├── POST /api/update                → install that release (admin)
+  ├── GET  /api/update/status         → install progress
   ├── GET  /api/schedule              → current config + next run + backup list
   ├── POST /api/schedule              → update config + restart cron
   ├── POST /api/schedule/run          → immediate backup trigger
@@ -369,6 +374,10 @@ npm test
 Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm64). The binary is a self-contained Node.js 22 executable — no Node.js installation required on the device.
 
 ## Changelog
+
+### v1.4.3
+- **Scheduled archives no longer skipped** — entries with the same frequency fire at the same moment, and since 1.3.19 only the first one ran. The others were dropped without an error or a history record. They now wait and run one after another.
+- **Update button** — the Status card checks GitHub for a newer release and an admin can install it.
 
 ### v1.4.2
 - **Security: tokens no longer stored in archives** — git used to be given `https://x-access-token:TOKEN@github.com/...`, and `git clone --mirror` writes that URL into the mirror's `config`, so every repository and wiki archive contained the token in plain text (readable in any unencrypted `.tar.gz`). git now gets the token as a one-command HTTP header scoped to `https://github.com/`, so it is never written to disk. Rotate any token used before 1.4.2 and treat older unencrypted archives as containing it.

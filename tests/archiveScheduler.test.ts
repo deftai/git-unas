@@ -1,0 +1,130 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+const ticks: Array<() => void> = [];
+jest.mock('node-cron', () => ({
+  schedule: (_expr: string, fn: () => void) => {
+    ticks.push(fn);
+    return { stop: jest.fn() };
+  },
+}));
+const listOrgRepos = jest.fn();
+jest.mock('../src/services/githubService', () => ({
+  listOrgRepos: (...args: unknown[]) => listOrgRepos(...args),
+}));
+
+let tmpDir: string;
+
+function orgEntry(owner: string) {
+  return {
+    id: `id-${owner}`,
+    type: 'org' as const,
+    owner,
+    includeRepos: ['*'],
+    excludeRepos: [],
+    frequency: null,
+    retentionDays: null,
+    enabled: true,
+    lastRun: null,
+    lastStatus: null,
+    lastMessage: null,
+  };
+}
+
+async function setup(owners: string[]) {
+  const archive = await import('../src/services/archiveService');
+  archive.saveArchiveConfig({
+    ...archive.loadArchiveConfig(),
+    githubToken: 'tok',
+    baseDir: path.join(tmpDir, 'archives'),
+    entries: owners.map(orgEntry),
+  });
+  archive.startArchiveScheduler(archive.loadArchiveConfig());
+  return archive;
+}
+
+const calledOwners = () => listOrgRepos.mock.calls.map((c) => c[1]);
+
+async function settle() {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+beforeEach(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-sched-test-'));
+  process.env.ARCHIVE_CONFIG_PATH = path.join(tmpDir, 'archive-config.json');
+  process.env.ARCHIVE_CACHE_PATH = path.join(tmpDir, 'archive-cache.json');
+  process.env.ARCHIVE_RUNS_PATH = path.join(tmpDir, 'archive-runs.json');
+  process.env.SLACK_CONFIG_PATH = path.join(tmpDir, 'slack-config.json');
+  process.env.GIT_UNAS_SKIP_METADATA = '1';
+  ticks.length = 0;
+  listOrgRepos.mockReset().mockResolvedValue([]);
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  jest.resetModules();
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  delete process.env.ARCHIVE_CONFIG_PATH;
+  delete process.env.ARCHIVE_CACHE_PATH;
+  delete process.env.ARCHIVE_RUNS_PATH;
+  delete process.env.SLACK_CONFIG_PATH;
+  delete process.env.GIT_UNAS_SKIP_METADATA;
+});
+
+describe('scheduled archive queue', () => {
+  it('runs every entry when several fire on the same tick', async () => {
+    const archive = await setup(['one', 'two', 'three']);
+    ticks.forEach((tick) => tick());
+    await settle();
+    expect(calledOwners()).toEqual(['one', 'two', 'three']);
+    expect(archive.loadArchiveConfig().entries.map((e) => e.lastStatus)).toEqual([
+      'ok',
+      'ok',
+      'ok',
+    ]);
+  });
+
+  it('continues with the next entry after one fails', async () => {
+    const archive = await setup(['one', 'two']);
+    listOrgRepos.mockRejectedValueOnce(new Error('boom'));
+    ticks.forEach((tick) => tick());
+    await settle();
+    expect(archive.loadArchiveConfig().entries.map((e) => e.lastStatus)).toEqual(['error', 'ok']);
+  });
+
+  it('waits for a running restore and queues each entry only once', async () => {
+    const archive = await setup(['one', 'two']);
+    expect(archive.tryBeginOperation('restore')).toBe(true);
+    ticks.forEach((tick) => tick());
+    ticks.forEach((tick) => tick());
+    await settle();
+    expect(calledOwners()).toEqual([]);
+    archive.endOperation();
+    await settle();
+    expect(calledOwners()).toEqual(['one', 'two']);
+  });
+
+  it('skips an entry disabled while it was waiting', async () => {
+    const archive = await setup(['one', 'two']);
+    archive.tryBeginOperation('restore');
+    ticks.forEach((tick) => tick());
+    const config = archive.loadArchiveConfig();
+    config.entries[0].enabled = false;
+    archive.saveArchiveConfig(config);
+    archive.endOperation();
+    await settle();
+    expect(calledOwners()).toEqual(['two']);
+  });
+
+  it('drops waiting entries when the scheduler is stopped', async () => {
+    const archive = await setup(['one']);
+    archive.tryBeginOperation('restore');
+    ticks.forEach((tick) => tick());
+    archive.stopArchiveScheduler();
+    archive.endOperation();
+    await settle();
+    expect(calledOwners()).toEqual([]);
+  });
+});
