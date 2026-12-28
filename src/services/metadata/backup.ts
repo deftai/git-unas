@@ -1,9 +1,12 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
+import type { ReadableStream } from 'stream/web';
 import { GithubApiError } from '../githubService';
 import { redactSecrets } from '../redact';
+import { makeWorkDir, moveIntoPlace } from '../workDir';
 import { encryptFile } from '../encryptService';
 import { githubAuthArgs, githubAuthSecret, githubUrl } from '../gitAuth';
 import { ghJson, ghListAll, ghListWrapped, isMissingAccess } from './githubClient';
@@ -65,6 +68,7 @@ async function captureCategory(
   try {
     categories[name] = await fn();
   } catch (err) {
+    if (isDiskError(err)) throw err;
     const reason = err instanceof Error ? err.message : String(err);
     if (isMissingAccess(err) || err instanceof GithubApiError) {
       console.error(`[git-unas] metadata ${name} skipped: ${reason.slice(0, 300)}`);
@@ -109,6 +113,7 @@ async function downloadAttachments(
       await downloadFile(token, url, path.join(destDir, 'issue-assets', file));
       saved.push({ url, file });
     } catch (err) {
+      if (isDiskError(err)) throw err;
       console.error(
         `[git-unas] issue attachment skipped: ${err instanceof Error ? err.message.slice(0, 200) : err}`,
       );
@@ -126,9 +131,16 @@ async function downloadFile(token: string, url: string, dest: string): Promise<v
     },
   });
   if (!res.ok) throw new GithubApiError(url, res.status, res.statusText, await res.text());
-  const buf = Buffer.from(await res.arrayBuffer());
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.writeFileSync(dest, buf);
+  // Stream to disk: release assets can be 2 GB each, more than the device can hold in memory.
+  if (!res.body) fs.writeFileSync(dest, '');
+  else await pipeline(Readable.fromWeb(res.body as ReadableStream), fs.createWriteStream(dest));
+}
+
+/** A full or failing disk ends the whole archive. It is not a missing permission to skip over. */
+function isDiskError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOSPC' || code === 'EDQUOT' || code === 'EIO' || code === 'EROFS';
 }
 
 export async function captureRepoMetadata(options: {
@@ -270,6 +282,7 @@ export async function captureRepoMetadata(options: {
           await downloadFile(token, url, path.join(assetDir, file));
           saved.push({ name, file });
         } catch (err) {
+          if (isDiskError(err)) throw err;
           if (!isMissingAccess(err)) {
             console.error(
               `[git-unas] release asset skipped: ${err instanceof Error ? err.message : err}`,
@@ -443,6 +456,8 @@ export async function writeMetadataArchive(options: {
   owner: string;
   repo: string;
   runDir: string;
+  /** Archive base directory; work files go on its volume. */
+  baseDir?: string;
   enabled?: Record<string, boolean> | null;
   lfs?: LfsResult;
   encrypt?: boolean;
@@ -450,34 +465,33 @@ export async function writeMetadataArchive(options: {
   skipProjectsOwnedBy?: string;
 }): Promise<string | null> {
   if (process.env.GIT_UNAS_SKIP_METADATA === '1') return null;
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-meta-'));
+  const work = makeWorkDir(options.baseDir, 'meta');
   const secrets = [options.token, options.passphrase || ''];
   try {
+    const tree = path.join(work, 'tree');
+    fs.mkdirSync(tree);
     await captureRepoMetadata({
       token: options.token,
       owner: options.owner,
       repo: options.repo,
-      destDir: work,
+      destDir: tree,
       enabled: options.enabled,
       lfs: options.lfs,
       skipProjectsOwnedBy: options.skipProjectsOwnedBy,
     });
     const tarName = `${options.owner}__${options.repo}.meta.tar.gz`;
-    const tarPath = path.join(options.runDir, tarName);
-    await run('tar', ['-czf', tarPath, '-C', work, '.'], secrets);
+    // Built in the work folder, so an interrupted run leaves nothing unencrypted in the archive.
+    const tarPath = path.join(work, tarName);
+    await run('tar', ['-czf', tarPath, '-C', tree, '.'], secrets);
     if (options.encrypt && options.passphrase) {
-      const encPath = `${tarPath}.unas`;
+      const encPath = path.join(options.runDir, `${tarName}.unas`);
       await encryptFile({ source: tarPath, destination: encPath, passphrase: options.passphrase });
-      fs.unlinkSync(tarPath);
       return encPath;
     }
-    return tarPath;
+    return moveIntoPlace(tarPath, path.join(options.runDir, tarName));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    console.error(
-      `[git-unas] metadata archive ${options.owner}/${options.repo} failed: ${redactSecrets(message, secrets)}`,
-    );
-    return null;
+    throw new Error(redactSecrets(message, secrets));
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

@@ -34,6 +34,12 @@ function fakeProc(code: number, out = '', err = '') {
   return p;
 }
 
+/** Succeeds like the real command, including writing the archive for `tar -czf <path>`. */
+function fakeCommand(_cmd: string, args: readonly string[]) {
+  if (args[0] === '-czf') fs.writeFileSync(args[1], 'tar');
+  return fakeProc(0);
+}
+
 let tmpDir: string;
 
 beforeEach(() => {
@@ -327,9 +333,7 @@ describe('archiveRepo', () => {
     const { spawn: freshSpawn } = jest.requireMock('child_process') as {
       spawn: jest.MockedFunction<typeof spawn>;
     };
-    freshSpawn
-      .mockReturnValueOnce(fakeProc(0)) // git clone
-      .mockReturnValueOnce(fakeProc(0)); // tar
+    freshSpawn.mockImplementation(fakeCommand as unknown as typeof spawn);
 
     const { archiveRepo, loadArchiveConfig } = await imp();
     const cfg = { ...loadArchiveConfig(), githubToken: 'tok', baseDir: tmpDir };
@@ -425,7 +429,7 @@ describe('multi-org archive identity', () => {
       { name: 'api', archived: false, pushed_at: `push-${org}` },
     ]);
     const { spawn: freshSpawn } = jest.requireMock('child_process') as { spawn: jest.Mock };
-    freshSpawn.mockImplementation(() => fakeProc(0));
+    freshSpawn.mockImplementation(fakeCommand as unknown as typeof spawn);
 
     const { archiveOrgEntry, loadArchiveCache, pruneOldRunDirs, loadArchiveConfig } = await imp();
     const cfg = {

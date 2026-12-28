@@ -1,13 +1,13 @@
 import * as cron from 'node-cron';
 import crypto from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { listOrgRepos } from './githubService';
 import { encryptFile } from './encryptService';
 import { notifyRun } from './notifyService';
 import { redactSecrets } from './redact';
+import { makeWorkDir, moveIntoPlace } from './workDir';
 import { githubAuthArgs, githubAuthSecret, githubUrl } from './gitAuth';
 import { writeMetadataArchive, LfsResult } from './metadata/backup';
 import { findOrgProjectsFile, writeOrgProjectsFile } from './metadata/orgProjects';
@@ -447,7 +447,7 @@ export async function archiveRepo(
 
   // Owner-qualified prefix so two orgs archiving the same repo name do not share a folder.
   const destDir = runDir ?? makeRunDir(config.baseDir, runDirPrefix(owner, repo));
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-archive-'));
+  const tmpDir = makeWorkDir(config.baseDir, 'archive');
   const cloneDir = path.join(tmpDir, `${repo}.git`);
 
   try {
@@ -464,18 +464,18 @@ export async function archiveRepo(
     await fetchLfsIntoMirror(cloneDir, config.githubToken);
 
     const tarName = `${owner}__${repo}.tar.gz`;
-    const tarPath = path.join(destDir, tarName);
+    // Built in the work folder, so an interrupted run leaves nothing unencrypted in the archive.
+    const tarPath = path.join(tmpDir, tarName);
 
     await runCommand('tar', ['-czf', tarPath, '-C', tmpDir, `${repo}.git`]);
 
     if (config.encrypt && config.passphrase) {
-      const encPath = `${tarPath}.unas`;
+      const encPath = path.join(destDir, `${tarName}.unas`);
       await encryptFile({ source: tarPath, destination: encPath, passphrase: config.passphrase });
-      fs.unlinkSync(tarPath);
       return encPath;
     }
 
-    return tarPath;
+    return moveIntoPlace(tarPath, path.join(destDir, tarName));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const redacted = redactSecrets(message, [
@@ -516,6 +516,7 @@ async function fetchLfsIntoMirror(cloneDir: string, token: string): Promise<void
   }
 }
 
+/** Returns null on success, or why the metadata was not saved. The git archive is kept either way. */
 async function backupMetadataFor(
   entry: ArchiveEntry,
   config: ArchiveConfig,
@@ -523,19 +524,27 @@ async function backupMetadataFor(
   repo: string,
   runDir: string,
   lfs: LfsResult,
-): Promise<void> {
-  if (entry.metadataBackup === false) return;
-  await writeMetadataArchive({
-    token: tokenForEntry(config, entry),
-    owner,
-    repo,
-    runDir,
-    enabled: entry.metadataCategories,
-    lfs,
-    encrypt: config.encrypt,
-    passphrase: config.passphrase,
-    skipProjectsOwnedBy: entry.type === 'org' ? entry.owner : undefined,
-  });
+): Promise<string | null> {
+  if (entry.metadataBackup === false) return null;
+  const token = tokenForEntry(config, entry);
+  try {
+    await writeMetadataArchive({
+      token,
+      owner,
+      repo,
+      runDir,
+      baseDir: config.baseDir,
+      enabled: entry.metadataCategories,
+      lfs,
+      encrypt: config.encrypt,
+      passphrase: config.passphrase,
+      skipProjectsOwnedBy: entry.type === 'org' ? entry.owner : undefined,
+    });
+    return null;
+  } catch (err) {
+    logFailure(`metadata archive ${owner}/${repo}`, err, [token, config.passphrase]);
+    return err instanceof Error ? err.message : String(err);
+  }
 }
 
 /** Token used to clone this entry. Per-entry token wins over the global archive token. */
@@ -569,6 +578,10 @@ export async function archiveOrgEntry(
       logFailure(`prune ${entry.owner}`, err);
     }
   }
+}
+
+function metadataFailure(repo: string, message: string) {
+  return { repo: `${repo} metadata`, status: 'error' as const, message };
 }
 
 async function archiveOrgEntryBody(
@@ -606,11 +619,12 @@ async function archiveOrgEntryBody(
       try {
         const linkPath = symlinkRepo(cached.archivePath, runDir, archiveFilename);
         skipProgress(r.name);
-        await backupMetadataFor(entry, config, entry.owner, r.name, runDir, {
+        const metaError = await backupMetadataFor(entry, config, entry.owner, r.name, runDir, {
           status: 'skipped',
           reason: 'git snapshot unchanged; LFS objects stay in the previous mirror',
         });
         results.push({ repo: r.name, status: 'skipped', message: linkPath });
+        if (metaError) results.push(metadataFailure(r.name, metaError));
         continue;
       } catch {
         // Symlink failed (cross-filesystem, etc.) — fall through to full archive.
@@ -620,11 +634,19 @@ async function archiveOrgEntryBody(
     // --- Full archive ---
     try {
       const dest = await archiveRepo(entry.owner, r.name, entryConfig, retention, runDir);
-      await backupMetadataFor(entry, config, entry.owner, r.name, runDir, lastLfs);
+      const metaError = await backupMetadataFor(
+        entry,
+        config,
+        entry.owner,
+        r.name,
+        runDir,
+        lastLfs,
+      );
       cache[cacheKey] = { pushedAt: r.pushed_at, archivePath: dest };
       cacheChanged = true;
       advanceProgress(r.name, false);
       results.push({ repo: r.name, status: 'ok', message: dest });
+      if (metaError) results.push(metadataFailure(r.name, metaError));
     } catch (err) {
       advanceProgress(r.name, true);
       const message = err instanceof Error ? err.message : String(err);
@@ -840,7 +862,8 @@ function completeProgress(runDir?: string, errorRepos?: string[]): void {
     skipped,
     errors,
     errorRepos: errorRepos ?? [],
-    status: errors === 0 ? 'ok' : succeeded === 0 ? 'failed' : 'partial',
+    // errorRepos can name metadata or org projects while every repo succeeded.
+    status: !errors && !errorRepos?.length ? 'ok' : errors && !succeeded ? 'failed' : 'partial',
     kind: _progress.kind,
   });
 }
@@ -862,16 +885,22 @@ function updateEntryStatus(id: string, status: 'ok' | 'error', message: string):
   }
 }
 
-/** Name each failed repo with its reason, so the entries list explains the error. */
+const MAX_LISTED_ERRORS = 5;
+
+/** Name failed repos with their reason, so the entries list explains the error. */
 function summarizeErrors(
   errors: { repo: string; message: string }[],
   secrets: Array<string | null | undefined>,
 ): string {
-  const details = errors.map(({ repo, message }) => {
+  const details = errors.slice(0, MAX_LISTED_ERRORS).map(({ repo, message }) => {
     const reason = redactSecrets(message, secrets).replace(/\s+/g, ' ').trim();
     return `${repo} (${reason.length > 300 ? `${reason.slice(0, 300)}…` : reason})`;
   });
-  return `${errors.length} ${errors.length === 1 ? 'error' : 'errors'}: ${details.join(', ')}`;
+  const hidden = errors.length - details.length;
+  return (
+    `${errors.length} ${errors.length === 1 ? 'error' : 'errors'}: ${details.join(', ')}` +
+    (hidden ? `, and ${hidden} more (journalctl -u git-unas)` : '')
+  );
 }
 
 async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<void> {
@@ -884,10 +913,25 @@ async function runEntry(entry: ArchiveEntry, config: ArchiveConfig): Promise<voi
       const entryConfig: ArchiveConfig = { ...config, githubToken: tokenForEntry(config, entry) };
       try {
         const dest = await archiveRepo(entry.owner, entry.repo!, entryConfig, retention, runDir);
-        await backupMetadataFor(entry, config, entry.owner, entry.repo!, runDir, lastLfs);
+        const metaError = await backupMetadataFor(
+          entry,
+          config,
+          entry.owner,
+          entry.repo!,
+          runDir,
+          lastLfs,
+        );
+        const errors = metaError ? [metadataFailure(entry.repo!, metaError)] : [];
         advanceProgress(entry.repo!, false);
-        completeProgress(runDir, []);
-        updateEntryStatus(entry.id, 'ok', dest);
+        completeProgress(
+          runDir,
+          errors.map((e) => e.repo),
+        );
+        if (errors.length === 0) updateEntryStatus(entry.id, 'ok', dest);
+        else {
+          const secrets = [entryConfig.githubToken, config.passphrase];
+          updateEntryStatus(entry.id, 'error', summarizeErrors(errors, secrets));
+        }
       } finally {
         try {
           pruneOldRunDirs(config.baseDir, retention, { owner: entry.owner, repo: entry.repo });
@@ -1094,7 +1138,9 @@ function confineToDir(root: string, candidate: string): string {
 
 function logFailure(where: string, err: unknown, secrets?: Array<string | null | undefined>): void {
   const raw = err instanceof Error ? err.message : String(err);
-  console.error(`[git-unas] ${where} failed: ${redactSecrets(raw, secrets)}`);
+  // One line per failure, so `journalctl | grep failed` shows the reason too.
+  const line = redactSecrets(raw, secrets).replace(/\s+/g, ' ').trim();
+  console.error(`[git-unas] ${where} failed: ${line}`);
 }
 
 export function runDirSortKey(name: string): number {

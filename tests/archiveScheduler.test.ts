@@ -15,6 +15,11 @@ jest.mock('../src/services/githubService', () => ({
 }));
 
 const TOKEN = 'ghp_schedulertesttoken';
+const writeMetadataArchive = jest.fn();
+jest.mock('../src/services/metadata/backup', () => ({
+  writeMetadataArchive: (...args: unknown[]) => writeMetadataArchive(...args),
+}));
+
 let tmpDir: string;
 
 function orgEntry(owner: string) {
@@ -60,6 +65,7 @@ beforeEach(() => {
   process.env.GIT_UNAS_SKIP_METADATA = '1';
   ticks.length = 0;
   listOrgRepos.mockReset().mockResolvedValue([]);
+  writeMetadataArchive.mockReset().mockResolvedValue(null);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.resetModules();
 });
@@ -149,6 +155,32 @@ describe('scheduled archive queue', () => {
     expect(entry.lastStatus).toBe('error');
     expect(entry.lastMessage).toMatch(/^1 error: bad \(disk full/);
     expect(entry.lastMessage).not.toContain(TOKEN);
+  });
+
+  it('reports repos whose metadata failed, even when their git archive is unchanged', async () => {
+    const archive = await setup(['one']);
+    const previous = path.join(tmpDir, 'previous.tar.gz');
+    fs.writeFileSync(previous, 'x');
+    const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+    fs.writeFileSync(
+      process.env.ARCHIVE_CACHE_PATH!,
+      JSON.stringify(
+        Object.fromEntries(
+          names.map((n) => [`one/${n}`, { pushedAt: 'p', archivePath: previous }]),
+        ),
+      ),
+    );
+    listOrgRepos.mockResolvedValue(
+      names.map((name) => ({ name, archived: false, pushed_at: 'p' })),
+    );
+    writeMetadataArchive.mockRejectedValue(new Error('ENOSPC: no space left on device'));
+    archive.startEntryNow('id-one');
+    await settle();
+    const [entry] = archive.loadArchiveConfig().entries;
+    expect(entry.lastStatus).toBe('error');
+    expect(entry.lastMessage).toMatch(/^7 errors: a metadata \(ENOSPC/);
+    expect(entry.lastMessage).toContain('and 2 more');
+    expect(archive.loadRunHistory()[0]).toMatchObject({ status: 'partial', skipped: 7, errors: 0 });
   });
 
   it('drops waiting entries when the scheduler is stopped', async () => {

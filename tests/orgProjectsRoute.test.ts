@@ -59,6 +59,7 @@ describe('POST /api/archive/restore/org-projects', () => {
     expect(orgProjects.readOrgProjectsFile).toHaveBeenCalledWith(
       '/arc/acme_run/acme.org-projects.json',
       'saved-pass',
+      '/arc',
     );
     expect(orgProjects.restoreOrgProjects).not.toHaveBeenCalled();
     expect(tryBegin).not.toHaveBeenCalled();

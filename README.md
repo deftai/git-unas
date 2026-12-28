@@ -376,6 +376,13 @@ Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm
 
 ## Changelog
 
+### v1.4.5
+- **Large release files no longer crash the service** — metadata backup read each release asset into memory. Assets of about 2 GB used up the device's memory, git-unas was killed, and that entry and every entry after it were lost. Downloads, encryption, decryption, and restore uploads now stream. The encrypted file format is unchanged.
+- **Work files moved off `/tmp`** — on UniFi OS that is a 2 GB RAM disk. Mirrors and metadata are now prepared in `.git-unas-tmp` inside the archive directory. Leftovers of an interrupted run, including those in `/tmp` from older versions, are removed at startup.
+- **No unencrypted leftovers** — with encryption on, the plain archive is no longer written to the run folder first.
+- **Metadata failures are shown** — a repository whose metadata could not be saved marks the entry as failed. It used to be logged only.
+- **Expired sessions** — after a restart the page goes to the login form instead of showing old progress.
+
 ### v1.4.4
 - **Archive progress stays visible** — a manual run used to hold one request open until the backup finished, which nginx cut off after 5 minutes. Clicking again showed "already running" and hid the progress bar. Runs now start in the background, and the page shows progress for manual and scheduled runs, also after a reload.
 - **Failure reasons** — an entry with errors says why each repository failed, not only its name.

@@ -13,6 +13,7 @@ import { authRouter } from './routes/auth';
 import { slackRouter } from './routes/slack';
 import { updateRouter } from './routes/update';
 import { requireAuth } from './middleware/requireAuth';
+import { removeStaleWorkDirs } from './services/workDir';
 import { loadConfig, startScheduler } from './services/scheduleService';
 import { loadArchiveConfig, startArchiveScheduler } from './services/archiveService';
 import { loadBwArchiveConfig, startBwArchiveScheduler } from './services/bitwardenArchiveService';
@@ -73,6 +74,8 @@ app.get(/.*/, (_req, res) => {
 export { app };
 
 if (require.main === module) {
+  removeStaleWorkDirs(loadArchiveConfig().baseDir);
+
   // Auto-start schedulers from persisted config
   startScheduler(loadConfig());
   startArchiveScheduler(loadArchiveConfig());

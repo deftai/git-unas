@@ -1,7 +1,6 @@
 import { spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import pkgJson from '../../package.json';
 import { endOperation, tryBeginOperation } from './archiveService';
@@ -147,7 +146,8 @@ async function downloadAndInstall(release: Release, version: string): Promise<vo
   const actual = crypto.createHash('sha256').update(deb).digest('hex');
   if (actual !== expected) throw new Error('Downloaded package does not match its SHA-256 digest');
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-unas-update-'));
+  // Not the system temp directory: on UniFi OS that is a small RAM disk that can be full.
+  const dir = fs.mkdtempSync('/var/tmp/git-unas-update-');
   try {
     const debPath = path.join(dir, name);
     fs.writeFileSync(debPath, deb);
