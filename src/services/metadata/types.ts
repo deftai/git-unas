@@ -25,6 +25,8 @@ export interface CategoryResult {
   status: 'ok' | 'skipped';
   count?: number;
   reason?: string;
+  /** Set when data could not be read for a reason other than GitHub refusing access. */
+  error?: string;
 }
 
 export interface MetadataManifest {

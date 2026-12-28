@@ -41,6 +41,50 @@ function readJson<T>(dir: string, name: string): T | null {
   return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
 }
 
+/**
+ * Items of a saved array, one at a time. A busy repository's pulls.json is
+ * hundreds of MB, close to the longest string Node can hold. Backups from
+ * before v1.4.6 are indented rather than one item per line and are read whole.
+ */
+export function* readJsonItems(dir: string, name: string): Generator<Record<string, unknown>> {
+  const file = path.join(dir, name);
+  if (!fs.existsSync(file)) return;
+  const fd = fs.openSync(file, 'r');
+  try {
+    const start = Buffer.alloc(3);
+    fs.readSync(fd, start, 0, 3, 0);
+    if (start.toString() !== '[\n{') {
+      yield* readJson<Record<string, unknown>[]>(dir, name) ?? [];
+      return;
+    }
+    const parse = (parts: Buffer[]): Record<string, unknown> | null => {
+      const line = Buffer.concat(parts).toString('utf8').replace(/,$/, '');
+      return line === '[' || line === ']' || line === '' ? null : JSON.parse(line);
+    };
+    let pending: Buffer[] = [];
+    for (;;) {
+      const chunk = Buffer.alloc(1024 * 1024);
+      const size = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (size === 0) break;
+      let from = 0;
+      for (;;) {
+        const end = chunk.subarray(0, size).indexOf(10, from);
+        if (end === -1) break;
+        const item = parse([...pending, chunk.subarray(from, end)]);
+        pending = [];
+        from = end + 1;
+        if (item) yield item;
+      }
+      if (from < size) pending.push(chunk.subarray(from, size));
+    }
+    if (Buffer.concat(pending).toString('utf8').trim() !== ']') {
+      throw new Error(`${name} in the backup is cut short`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function loginOf(value: unknown): string {
   if (!value || typeof value !== 'object') return '';
   const login = (value as { login?: unknown }).login;
@@ -64,10 +108,8 @@ function commentsOf(value: unknown): { user: string; createdAt: string; body: st
 }
 
 export function numberedFromBackup(dir: string): NumberedBackupItem[] {
-  const issues = readJson<Record<string, unknown>[]>(dir, 'issues.json') ?? [];
-  const pulls = readJson<Record<string, unknown>[]>(dir, 'pulls.json') ?? [];
   const items: NumberedBackupItem[] = [];
-  for (const issue of issues) {
+  for (const issue of readJsonItems(dir, 'issues.json')) {
     const number = Number(issue.number);
     if (!Number.isInteger(number)) continue;
     items.push({
@@ -82,7 +124,7 @@ export function numberedFromBackup(dir: string): NumberedBackupItem[] {
       comments: commentsOf(issue.comments),
     });
   }
-  for (const pull of pulls) {
+  for (const pull of readJsonItems(dir, 'pulls.json')) {
     const number = Number(pull.number);
     if (!Number.isInteger(number)) continue;
     const head = asRecord(pull.head);
@@ -333,10 +375,16 @@ export async function restoreMetadata(options: {
         'More than 500 issue numbers were missing, so placeholders were not inserted and GitHub numbers will not match the backup.',
       );
     }
-    const rawIssues = readJson<Record<string, unknown>[]>(metaDir, 'issues.json') ?? [];
-    const rawPulls = readJson<Record<string, unknown>[]>(metaDir, 'pulls.json') ?? [];
-    const rawByNumber = new Map<number, Record<string, unknown>>();
-    for (const row of [...rawIssues, ...rawPulls]) rawByNumber.set(Number(row.number), row);
+    // Only the fields used below. The full rows can be hundreds of MB.
+    const rawIssues: { number: unknown; sub_issues: unknown }[] = [];
+    const rawByNumber = new Map<number, { labels: unknown; milestone: unknown }>();
+    for (const row of readJsonItems(metaDir, 'issues.json')) {
+      rawIssues.push({ number: row.number, sub_issues: row.sub_issues });
+      rawByNumber.set(Number(row.number), { labels: row.labels, milestone: row.milestone });
+    }
+    for (const row of readJsonItems(metaDir, 'pulls.json')) {
+      rawByNumber.set(Number(row.number), { labels: row.labels, milestone: row.milestone });
+    }
     const newIdByNumber = new Map<number, number>();
     const pullNumbers = new Set(
       items.filter((item) => item.kind === 'pull').map((item) => item.number),

@@ -376,6 +376,14 @@ Tested on Ubiquiti Dream Machine / Dream Router running UniFi OS 4.x (Debian arm
 
 ## Changelog
 
+### v1.4.6
+- **Far fewer GitHub requests** — comments are read for a whole repository at once, and reviews and commits in batches of pull requests. Before, each issue took 2 requests and each pull request 4, which for a large org is many times the 5,000 GitHub allows per hour. The saved data has the same format.
+- **Request limits are waited out** — a run pauses until GitHub's hourly limit resets and the page says until when. It used to give up after a few minutes, and could then save comments and reviews as empty.
+- **Incomplete metadata is reported** — if part of a repository's metadata could not be read, the rest is saved and the entry shows what is missing. Categories the token has no permission for are still skipped quietly.
+- **Dependabot alerts are saved** — GitHub refused the way they were requested, so they were always skipped.
+- **Very large repositories restore** — saved issues and pull requests are read one at a time instead of as one file.
+- **Progress inside a repository** — the page shows which metadata is being saved.
+
 ### v1.4.5
 - **Large release files no longer crash the service** — metadata backup read each release asset into memory. Assets of about 2 GB used up the device's memory, git-unas was killed, and that entry and every entry after it were lost. Downloads, encryption, decryption, and restore uploads now stream. The encrypted file format is unchanged.
 - **Work files moved off `/tmp`** — on UniFi OS that is a 2 GB RAM disk. Mirrors and metadata are now prepared in `.git-unas-tmp` inside the archive directory. Leftovers of an interrupted run, including those in `/tmp` from older versions, are removed at startup.

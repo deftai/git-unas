@@ -133,12 +133,18 @@ describe('scheduled archive queue', () => {
       operation: 'archive',
       waiting: 1,
       progress: null,
+      limitedUntil: null,
     });
     expect(() => archive.startAllNow()).toThrow('already running');
     expect(() => archive.startEntryNow('id-two')).toThrow('already running');
     await settle();
     expect(calledOwners()).toEqual(['one', 'two']);
-    expect(archive.getArchiveActivity()).toEqual({ operation: null, waiting: 0, progress: null });
+    expect(archive.getArchiveActivity()).toEqual({
+      operation: null,
+      waiting: 0,
+      progress: null,
+      limitedUntil: null,
+    });
   });
 
   it('stores why a repo failed, with the token redacted', async () => {

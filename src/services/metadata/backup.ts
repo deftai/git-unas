@@ -9,11 +9,12 @@ import { redactSecrets } from '../redact';
 import { makeWorkDir, moveIntoPlace } from '../workDir';
 import { encryptFile } from '../encryptService';
 import { githubAuthArgs, githubAuthSecret, githubUrl } from '../gitAuth';
-import { ghJson, ghListAll, ghListWrapped, isMissingAccess } from './githubClient';
+import { ghJson, ghListAll, ghListByCursor, ghListWrapped, isMissingAccess } from './githubClient';
 import { CategoryResult, MetadataCategory, MetadataManifest, enabledCategories } from './types';
 import { backupProjects } from './projects';
 import { backupEnvironments } from './environments';
 import { backupDiscussions } from './discussions';
+import { commentsByNumber, pullDetailsByNumber } from './conversations';
 
 function gitUnasVersion(): string {
   try {
@@ -70,14 +71,29 @@ async function captureCategory(
   } catch (err) {
     if (isDiskError(err)) throw err;
     const reason = err instanceof Error ? err.message : String(err);
-    if (isMissingAccess(err) || err instanceof GithubApiError) {
-      console.error(`[git-unas] metadata ${name} skipped: ${reason.slice(0, 300)}`);
-      categories[name] = skipped(reason.slice(0, 300));
-      return;
-    }
     console.error(`[git-unas] metadata ${name} skipped: ${reason.slice(0, 300)}`);
     categories[name] = skipped(reason.slice(0, 300));
+    // No access is expected for some tokens and repos. Anything else lost data.
+    if (!isMissingAccess(err)) {
+      categories[name].error = reason.slice(0, 300);
+    }
   }
+}
+
+/** Write a large array one item at a time, so it never exists as one huge string. */
+function writeJsonArray(dir: string, name: string, items: Iterable<unknown>): number {
+  const fd = fs.openSync(path.join(dir, name), 'w');
+  let count = 0;
+  try {
+    for (const item of items) {
+      fs.writeSync(fd, `${count ? ',\n' : '[\n'}${JSON.stringify(item)}`);
+      count++;
+    }
+    fs.writeSync(fd, count ? '\n]' : '[]');
+  } finally {
+    fs.closeSync(fd);
+  }
+  return count;
 }
 
 function writeJson(dir: string, name: string, value: unknown): void {
@@ -152,13 +168,20 @@ export async function captureRepoMetadata(options: {
   lfs?: LfsResult;
   /** Leave out projects this owner holds. Org runs save them once in the org projects file. */
   skipProjectsOwnedBy?: string;
+  /** Told what is being saved, for the progress display. */
+  note?: (text: string) => void;
 }): Promise<MetadataManifest> {
-  const { token, owner, repo, destDir } = options;
+  const { token, owner, repo, destDir, note } = options;
   const enabled = enabledCategories(options.enabled);
   const categories: Record<string, CategoryResult> = {};
   const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 
-  await captureCategory(categories, 'settings', enabled, async () => {
+  const capture = (name: MetadataCategory, fn: () => Promise<CategoryResult>) => {
+    note?.(`metadata: ${name}`);
+    return captureCategory(categories, name, enabled, fn);
+  };
+
+  await capture('settings', async () => {
     const { data } = await ghJson<Record<string, unknown>>(token, base);
     let topics: string[] = [];
     try {
@@ -191,83 +214,108 @@ export async function captureRepoMetadata(options: {
     return ok(1);
   });
 
-  await captureCategory(categories, 'labels', enabled, async () => {
+  await capture('labels', async () => {
     const labels = await ghListAll(token, `${base}/labels`);
     writeJson(destDir, 'labels.json', labels);
     return ok(labels.length);
   });
 
-  await captureCategory(categories, 'milestones', enabled, async () => {
+  await capture('milestones', async () => {
     const milestones = await ghListAll(token, `${base}/milestones?state=all`);
     writeJson(destDir, 'milestones.json', milestones);
     return ok(milestones.length);
   });
 
-  await captureCategory(categories, 'issues', enabled, async () => {
+  // Covers issues and pull requests, so read it once for both.
+  let issueComments: Promise<Map<number, Record<string, unknown>[]>> | null = null;
+  const loadIssueComments = () =>
+    (issueComments ??= commentsByNumber(token, `${base}/issues/comments`, 'issue_url', (page) =>
+      note?.(`metadata: comments, page ${page}`),
+    ));
+
+  await capture('issues', async () => {
     const all = await ghListAll<Record<string, unknown>>(
       token,
       `${base}/issues?state=all&filter=all`,
     );
     const issues = all.filter((item) => !item.pull_request);
+    const comments = issues.length ? await loadIssueComments() : new Map();
     const detailed = [];
     for (const issue of issues) {
       const number = Number(issue.number);
-      let comments: unknown[] = [];
       let subIssues: unknown[] = [];
-      try {
-        comments = await ghListAll(token, `${base}/issues/${number}/comments`);
-      } catch (err) {
-        if (!isMissingAccess(err)) throw err;
+      const summary = issue.sub_issues_summary as { total?: number } | undefined;
+      if (summary?.total !== 0) {
+        try {
+          subIssues = await ghListAll(token, `${base}/issues/${number}/sub_issues`);
+        } catch (err) {
+          if (!isMissingAccess(err)) throw err;
+        }
       }
-      try {
-        subIssues = await ghListAll(token, `${base}/issues/${number}/sub_issues`);
-      } catch (err) {
-        if (!isMissingAccess(err)) throw err;
-      }
-      const commentBodies = comments.map((comment) =>
-        comment && typeof comment === 'object' ? (comment as { body?: unknown }).body : '',
-      );
+      const own: Record<string, unknown>[] = comments.get(number) ?? [];
       const downloaded = await downloadAttachments(
         token,
         destDir,
         number,
-        attachmentUrls(issue.body, ...commentBodies),
+        attachmentUrls(issue.body, ...own.map((comment) => comment.body)),
       );
-      detailed.push({ ...issue, comments, sub_issues: subIssues, downloaded_assets: downloaded });
+      detailed.push({
+        ...issue,
+        comments: own,
+        sub_issues: subIssues,
+        downloaded_assets: downloaded,
+      });
     }
-    writeJson(destDir, 'issues.json', detailed);
-    return ok(detailed.length);
+    return ok(writeJsonArray(destDir, 'issues.json', detailed));
   });
 
-  await captureCategory(categories, 'pullRequests', enabled, async () => {
+  await capture('pullRequests', async () => {
     const pulls = await ghListAll<Record<string, unknown>>(token, `${base}/pulls?state=all`);
+    if (pulls.length === 0) return ok(writeJsonArray(destDir, 'pulls.json', []));
+    const orEmpty = async <T>(load: Promise<T>, empty: T): Promise<T> => {
+      try {
+        return await load;
+      } catch (err) {
+        if (isMissingAccess(err)) return empty;
+        throw err;
+      }
+    };
+    const issueCommentMap = await loadIssueComments();
+    const reviewComments = await commentsByNumber(
+      token,
+      `${base}/pulls/comments`,
+      'pull_request_url',
+      (page) => note?.(`metadata: review comments, page ${page}`),
+    );
+    const details = await orEmpty(
+      pullDetailsByNumber(token, owner, repo, (done) =>
+        note?.(`metadata: pull requests, ${done} of ${pulls.length}`),
+      ),
+      new Map(),
+    );
     const detailed = [];
     for (const pull of pulls) {
       const number = Number(pull.number);
-      const load = async (suffix: string) => {
-        try {
-          return await ghListAll(token, `${base}/pulls/${number}/${suffix}`);
-        } catch (err) {
-          if (isMissingAccess(err)) return [];
-          throw err;
-        }
+      const saved = details.get(number) ?? {
+        reviews: await orEmpty(ghListAll(token, `${base}/pulls/${number}/reviews`), []),
+        commits: await orEmpty(ghListAll(token, `${base}/pulls/${number}/commits`), []),
       };
       detailed.push({
         ...pull,
-        review_comments: await load('comments'),
-        reviews: await load('reviews'),
-        commits: await load('commits'),
-        issue_comments: await ghListAll(token, `${base}/issues/${number}/comments`).catch(() => []),
+        review_comments: reviewComments.get(number) ?? [],
+        reviews: saved.reviews,
+        commits: saved.commits,
+        issue_comments: issueCommentMap.get(number) ?? [],
       });
     }
-    writeJson(destDir, 'pulls.json', detailed);
-    return ok(detailed.length);
+    return ok(writeJsonArray(destDir, 'pulls.json', detailed));
   });
 
-  await captureCategory(categories, 'releases', enabled, async () => {
+  await capture('releases', async () => {
     const releases = await ghListAll<Record<string, unknown>>(token, `${base}/releases`);
     const assetDir = path.join(destDir, 'release-assets');
     fs.mkdirSync(assetDir, { recursive: true });
+    let assetError: string | undefined;
     for (const release of releases) {
       const assets = Array.isArray(release.assets)
         ? (release.assets as Record<string, unknown>[])
@@ -279,24 +327,25 @@ export async function captureRepoMetadata(options: {
         if (!url) continue;
         const file = `${release.id}-${name}`.replace(/[^A-Za-z0-9._-]/g, '_');
         try {
+          note?.(`metadata: release file ${name}`);
           await downloadFile(token, url, path.join(assetDir, file));
           saved.push({ name, file });
         } catch (err) {
           if (isDiskError(err)) throw err;
           if (!isMissingAccess(err)) {
-            console.error(
-              `[git-unas] release asset skipped: ${err instanceof Error ? err.message : err}`,
-            );
+            const reason = err instanceof Error ? err.message : String(err);
+            console.error(`[git-unas] release asset skipped: ${reason}`);
+            assetError ??= `${name}: ${reason.slice(0, 200)}`;
           }
         }
       }
       release.downloaded_assets = saved;
     }
     writeJson(destDir, 'releases.json', releases);
-    return ok(releases.length);
+    return { ...ok(releases.length), error: assetError };
   });
 
-  await captureCategory(categories, 'branchProtection', enabled, async () => {
+  await capture('branchProtection', async () => {
     const { data: repo } = await ghJson<{ default_branch?: string }>(token, base);
     const branch = repo.default_branch || 'main';
     let protection: unknown = null;
@@ -316,7 +365,7 @@ export async function captureRepoMetadata(options: {
     return ok(1);
   });
 
-  await captureCategory(categories, 'webhooks', enabled, async () => {
+  await capture('webhooks', async () => {
     const hooks = await ghListAll<Record<string, unknown>>(token, `${base}/hooks`);
     for (const hook of hooks) {
       const config = hook.config as Record<string, unknown> | undefined;
@@ -326,25 +375,25 @@ export async function captureRepoMetadata(options: {
     return ok(hooks.length);
   });
 
-  await captureCategory(categories, 'deployKeys', enabled, async () => {
+  await capture('deployKeys', async () => {
     const keys = await ghListAll(token, `${base}/keys`);
     writeJson(destDir, 'deploy-keys.json', keys);
     return ok(keys.length);
   });
 
-  await captureCategory(categories, 'collaborators', enabled, async () => {
+  await capture('collaborators', async () => {
     const people = await ghListAll(token, `${base}/collaborators?affiliation=direct`);
     writeJson(destDir, 'collaborators.json', people);
     return ok(people.length);
   });
 
-  await captureCategory(categories, 'teams', enabled, async () => {
+  await capture('teams', async () => {
     const teams = await ghListAll(token, `${base}/teams`);
     writeJson(destDir, 'teams.json', teams);
     return ok(teams.length);
   });
 
-  await captureCategory(categories, 'projects', enabled, async () => {
+  await capture('projects', async () => {
     const projects = await backupProjects(
       token,
       owner,
@@ -356,10 +405,10 @@ export async function captureRepoMetadata(options: {
     return ok(projects.length);
   });
 
-  await captureCategory(categories, 'dependabot', enabled, async () => {
+  await capture('dependabot', async () => {
     let alerts: unknown[] = [];
     try {
-      alerts = await ghListAll(token, `${base}/dependabot/alerts?state=open`);
+      alerts = await ghListByCursor(token, `${base}/dependabot/alerts?state=open`);
     } catch (err) {
       if (!isMissingAccess(err)) throw err;
     }
@@ -367,7 +416,7 @@ export async function captureRepoMetadata(options: {
     return ok(alerts.length);
   });
 
-  await captureCategory(categories, 'actions', enabled, async () => {
+  await capture('actions', async () => {
     const workflows = await ghListWrapped(token, `${base}/actions/workflows`, 'workflows').catch(
       (err) => {
         if (isMissingAccess(err)) return [];
@@ -396,20 +445,20 @@ export async function captureRepoMetadata(options: {
     return ok(Array.isArray(workflows) ? workflows.length : 0);
   });
 
-  await captureCategory(categories, 'environments', enabled, async () => {
+  await capture('environments', async () => {
     const envs = await backupEnvironments(token, base);
     writeJson(destDir, 'environments.json', envs);
     return ok(envs.length);
   });
 
-  await captureCategory(categories, 'discussions', enabled, async () => {
+  await capture('discussions', async () => {
     const saved = await backupDiscussions(token, owner, repo);
     if (!saved.enabled) return skipped('discussions are not enabled on this repository');
     writeJson(destDir, 'discussions.json', saved);
     return ok(saved.discussions.length);
   });
 
-  await captureCategory(categories, 'wiki', enabled, async () => {
+  await capture('wiki', async () => {
     const wikiDir = path.join(destDir, 'wiki.git');
     try {
       await run(
@@ -434,7 +483,7 @@ export async function captureRepoMetadata(options: {
     }
   });
 
-  await captureCategory(categories, 'lfs', enabled, async () => {
+  await capture('lfs', async () => {
     if (!options.lfs) return skipped('LFS is fetched into the git mirror during clone');
     if (options.lfs.status === 'ok') return ok();
     return skipped(options.lfs.reason || 'git-lfs was not used');
@@ -451,6 +500,15 @@ export async function captureRepoMetadata(options: {
   return manifest;
 }
 
+/** The archive is kept, but the run must not report data that failed to load as backed up. */
+function failIfIncomplete(manifest: MetadataManifest): void {
+  const failed = Object.entries(manifest.categories).filter(([, result]) => result.error);
+  if (failed.length === 0) return;
+  throw new Error(
+    `saved without all ${failed.map(([name, result]) => `${name}: ${result.error}`).join('; ')}`,
+  );
+}
+
 export async function writeMetadataArchive(options: {
   token: string;
   owner: string;
@@ -463,6 +521,7 @@ export async function writeMetadataArchive(options: {
   encrypt?: boolean;
   passphrase?: string;
   skipProjectsOwnedBy?: string;
+  note?: (text: string) => void;
 }): Promise<string | null> {
   if (process.env.GIT_UNAS_SKIP_METADATA === '1') return null;
   const work = makeWorkDir(options.baseDir, 'meta');
@@ -470,7 +529,7 @@ export async function writeMetadataArchive(options: {
   try {
     const tree = path.join(work, 'tree');
     fs.mkdirSync(tree);
-    await captureRepoMetadata({
+    const manifest = await captureRepoMetadata({
       token: options.token,
       owner: options.owner,
       repo: options.repo,
@@ -478,7 +537,9 @@ export async function writeMetadataArchive(options: {
       enabled: options.enabled,
       lfs: options.lfs,
       skipProjectsOwnedBy: options.skipProjectsOwnedBy,
+      note: options.note,
     });
+    options.note?.('metadata: saving');
     const tarName = `${options.owner}__${options.repo}.meta.tar.gz`;
     // Built in the work folder, so an interrupted run leaves nothing unencrypted in the archive.
     const tarPath = path.join(work, tarName);
@@ -486,9 +547,12 @@ export async function writeMetadataArchive(options: {
     if (options.encrypt && options.passphrase) {
       const encPath = path.join(options.runDir, `${tarName}.unas`);
       await encryptFile({ source: tarPath, destination: encPath, passphrase: options.passphrase });
+      failIfIncomplete(manifest);
       return encPath;
     }
-    return moveIntoPlace(tarPath, path.join(options.runDir, tarName));
+    const saved = moveIntoPlace(tarPath, path.join(options.runDir, tarName));
+    failIfIncomplete(manifest);
+    return saved;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(redactSecrets(message, secrets));
