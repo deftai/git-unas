@@ -919,11 +919,8 @@ export function startArchiveScheduler(config: ArchiveConfig): void {
     const freq = entry.frequency ?? config.defaultFrequency;
     const expr = frequencyToCron(freq);
     const task = cron.schedule(expr, () => {
-      const latest = loadArchiveConfig();
-      const latestEntry = latest.entries.find((e) => e.id === entry.id);
-      if (!latestEntry?.enabled) return;
-      if (!tryBeginOperation('archive')) return;
-      void runEntry(latestEntry, latest).finally(() => endOperation());
+      if (!_pendingEntryIds.includes(entry.id)) _pendingEntryIds.push(entry.id);
+      runNextPending();
     });
     _tasks.set(entry.id, task);
   }
@@ -932,6 +929,25 @@ export function startArchiveScheduler(config: ArchiveConfig): void {
 export function stopArchiveScheduler(): void {
   for (const task of _tasks.values()) task.stop();
   _tasks.clear();
+  _pendingEntryIds.length = 0;
+}
+
+/**
+ * Scheduled entries waiting for the operation lock, oldest first. Entries with
+ * the same frequency fire on the same tick, so they must wait, not be dropped.
+ */
+const _pendingEntryIds: string[] = [];
+
+/** Start the next waiting entry if nothing is running. endOperation calls this again. */
+function runNextPending(): void {
+  while (!_operation && _pendingEntryIds.length > 0) {
+    const id = _pendingEntryIds.shift();
+    // Reload: the entry may have been edited, disabled, or removed while waiting.
+    const config = loadArchiveConfig();
+    const entry = config.entries.find((e) => e.id === id);
+    if (!entry?.enabled || !tryBeginOperation('archive')) continue;
+    void runEntry(entry, config).finally(() => endOperation());
+  }
 }
 
 let _operation: 'archive' | 'restore' | null = null;
@@ -945,6 +961,7 @@ export function tryBeginOperation(kind: 'archive' | 'restore'): boolean {
 
 export function endOperation(): void {
   _operation = null;
+  runNextPending();
 }
 
 /** Run one entry immediately outside the scheduler (for manual trigger). */
